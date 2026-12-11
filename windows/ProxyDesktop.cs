@@ -25,6 +25,11 @@ namespace AnthropicProxyDesktop
         public Settings() {}
         public string Upstream = "https://api.openai.com";
         public string Secret = "";
+        public string ClientTokenSecret = "";
+        public bool AllowLan;
+        public string AcknowledgedHttpUpstreams = "";
+        public string SharedKeyUpstreams = "";
+        public bool RetryPosts;
         public string Bind = "127.0.0.1";
         public int Port = 3000;
         public string Completion = "";
@@ -40,14 +45,35 @@ namespace AnthropicProxyDesktop
         public string PidFile = "";
         public string LogFile = "";
 
-        public string GetKey()
+        static string ReadSecret(string encrypted)
         {
-            if (String.IsNullOrEmpty(Secret)) return "";
-            return Encoding.UTF8.GetString(ProtectedData.Unprotect(Convert.FromBase64String(Secret), null, DataProtectionScope.CurrentUser));
+            if (String.IsNullOrEmpty(encrypted)) return "";
+            return Encoding.UTF8.GetString(ProtectedData.Unprotect(Convert.FromBase64String(encrypted), null, DataProtectionScope.CurrentUser));
         }
-        public void SetKey(string key)
+        static string ProtectSecret(string value)
         {
-            Secret = String.IsNullOrEmpty(key) ? "" : Convert.ToBase64String(ProtectedData.Protect(Encoding.UTF8.GetBytes(key), null, DataProtectionScope.CurrentUser));
+            return String.IsNullOrEmpty(value) ? "" : Convert.ToBase64String(ProtectedData.Protect(Encoding.UTF8.GetBytes(value), null, DataProtectionScope.CurrentUser));
+        }
+        public string GetKey() { return ReadSecret(Secret); }
+        public void SetKey(string key) { Secret = ProtectSecret(key); }
+        internal string GetClientToken() { return ReadSecret(ClientTokenSecret); }
+        internal void SetClientToken(string token) { ClientTokenSecret = ProtectSecret(token); }
+
+        internal static string HttpUpstreams(string upstream)
+        {
+            return UpstreamUrls(upstream, "http");
+        }
+        internal static string UpstreamUrls(string upstream, string scheme = null)
+        {
+            var urls = new List<string>();
+            foreach (string value in (upstream ?? "").Split(';')) {
+                Uri url;
+                if (Uri.TryCreate(value.Trim(), UriKind.Absolute, out url) &&
+                    (url.Scheme == "http" || url.Scheme == "https") &&
+                    (scheme == null || scheme == url.Scheme))
+                    urls.Add(url.AbsoluteUri);
+            }
+            return String.Join(";", urls);
         }
         public void Validate()
         {
@@ -76,6 +102,9 @@ namespace AnthropicProxyDesktop
             else if (Uri.CheckHostName(host) == UriHostNameType.Dns) Bind = host;
             else throw new Exception("Enter a listening address, such as localhost, 127.0.0.1 or [::1].");
             if (Port < 1 || Port > 65535) throw new Exception("The listening port must be between 1 and 65535.");
+            string clientToken = GetClientToken();
+            if (clientToken.Length > 0 && (clientToken.Length < 24 || clientToken.Length > 256 || clientToken.Any(c => c < 33 || c > 126)))
+                throw new Exception("The proxy client token must contain 24 to 256 visible ASCII characters.");
             if (Passthrough && GetKey().Length != 0) throw new Exception("Clear the saved API key before enabling client API key passthrough.");
             foreach (string entry in ModelMap.Split(new[] { ';', '\n' }, StringSplitOptions.RemoveEmptyEntries))
             {
@@ -83,6 +112,16 @@ namespace AnthropicProxyDesktop
                 if (separator < 1 || String.IsNullOrWhiteSpace(entry.Substring(0, separator)) || String.IsNullOrWhiteSpace(entry.Substring(separator + 1)))
                     throw new Exception("Model mapping must use source=target entries separated by semicolons.");
             }
+        }
+        internal void ValidateForLaunch()
+        {
+            Validate();
+            System.Net.IPAddress address;
+            bool loopback = System.Net.IPAddress.TryParse(Bind.Trim('[', ']'), out address)
+                ? System.Net.IPAddress.IsLoopback(address)
+                : String.Equals(Bind, "localhost", StringComparison.OrdinalIgnoreCase);
+            if (!loopback && (!AllowLan || GetClientToken().Length == 0))
+                throw new Exception("A non-local listen address requires Allow LAN access and a proxy client token.");
         }
     }
 
@@ -183,17 +222,26 @@ namespace AnthropicProxyDesktop
         internal bool IsRunning()
         {
             int pid;
+            long created = 0;
             try {
                 using (var file = new FileStream(PidPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
                 using (var reader = new StreamReader(file))
-                    if (!Int32.TryParse(reader.ReadToEnd().Trim(), out pid) || pid <= 0) return false;
+                {
+                    if (file.Length > 128) return false;
+                    string[] record = reader.ReadToEnd().Split((char[])null, StringSplitOptions.RemoveEmptyEntries);
+                    if (record.Length == 0 || record.Length > 2 || !Int32.TryParse(record[0], out pid) || pid <= 0)
+                        return false;
+                    if (record.Length == 2 && (!Int64.TryParse(record[1], out created) || created <= 0))
+                        return false;
+                }
             }
             catch (FileNotFoundException) { return false; }
             catch (DirectoryNotFoundException) { return false; }
             try
             {
                 using (Process process = Process.GetProcessById(pid))
-                    return !process.HasExited && String.Equals(process.MainModule.FileName, Binary, StringComparison.OrdinalIgnoreCase);
+                    return !process.HasExited && String.Equals(process.MainModule.FileName, Binary, StringComparison.OrdinalIgnoreCase) &&
+                        (created == 0 || process.StartTime.ToUniversalTime().ToFileTimeUtc() == created);
             }
             catch (ArgumentException) { return false; }
             catch (InvalidOperationException) { return false; }
@@ -208,7 +256,7 @@ namespace AnthropicProxyDesktop
         internal void Start(Settings settings)
         {
             Trace("Start: validating saved settings");
-            settings.Validate();
+            settings.ValidateForLaunch();
             if (IsRunning()) return;
             string pid = String.IsNullOrWhiteSpace(settings.PidFile) ? Path.Combine(DirectoryPath, "proxy.pid") : settings.PidFile;
             string log = String.IsNullOrWhiteSpace(settings.LogFile) ? Path.Combine(DirectoryPath, "requests.log") : settings.LogFile;
@@ -217,6 +265,63 @@ namespace AnthropicProxyDesktop
             Trace("Start: launcher returned; checking PID");
             if (!IsRunning()) throw new Exception("The proxy did not start. Open Logs for details.");
             Trace("Start: process is running");
+        }
+        internal ProfileLibrary Apply(string profile, Settings candidate, bool? startup)
+        {
+            candidate.ValidateForLaunch();
+            var previous = Load();
+            bool hadSettings = File.Exists(SettingsPath);
+            bool wasRunning = IsRunning();
+            bool stoppedPrevious = false, savedCandidate = false, changedStartup = false;
+            bool previousStartup = startup.HasValue && Autostart;
+            try {
+                if (wasRunning) {
+                    Stop();
+                    stoppedPrevious = true;
+                    Start(candidate);
+                    VerifyHealth(candidate);
+                }
+                if (startup.HasValue) {
+                    SetAutostart(startup.Value);
+                    changedStartup = true;
+                }
+                Save(candidate);
+                savedCandidate = true;
+                Profiles.Save(profile, candidate);
+            } catch (Exception failure) {
+                var rollbackErrors = new List<string>();
+                if (changedStartup) Rollback(delegate { SetAutostart(previousStartup); }, rollbackErrors);
+                if (savedCandidate) Rollback(delegate {
+                    if (hadSettings) Save(previous);
+                    else File.Delete(SettingsPath);
+                }, rollbackErrors);
+                if (stoppedPrevious) {
+                    Rollback(delegate { if (IsRunning()) Stop(); }, rollbackErrors);
+                    Rollback(delegate { Start(previous); VerifyHealth(previous); }, rollbackErrors);
+                }
+                var command = failure as ProxyCommandException;
+                string details = command == null ? failure.Message : command.Message + Environment.NewLine + command.Details;
+                if (rollbackErrors.Count > 0) details += Environment.NewLine + "Could not fully restore the previous settings or proxy: " + String.Join("; ", rollbackErrors);
+                else if (stoppedPrevious) details += Environment.NewLine + "The previous proxy settings were restored.";
+                throw new ProxyCommandException("The update could not be applied.", details);
+            }
+            return Profiles.Read();
+        }
+        static void Rollback(Action action, List<string> errors)
+        {
+            try { action(); } catch (Exception error) { errors.Add(error.Message); }
+        }
+        static void VerifyHealth(Settings settings)
+        {
+            string host = settings.Bind == "0.0.0.0" ? "127.0.0.1" : settings.Bind == "[::]" ? "[::1]" : settings.Bind;
+            var request = (System.Net.HttpWebRequest)System.Net.WebRequest.Create("http://" + host + ":" + settings.Port + "/health");
+            request.Proxy = null;
+            request.Timeout = 2000;
+            request.ReadWriteTimeout = 2000;
+            request.AllowAutoRedirect = false;
+            using (var response = (System.Net.HttpWebResponse)request.GetResponse())
+                if (response.StatusCode != System.Net.HttpStatusCode.OK)
+                    throw new Exception("The proxy did not pass its local health check.");
         }
         internal void Stop()
         {
@@ -252,11 +357,18 @@ namespace AnthropicProxyDesktop
             {
                 string[] variables = { "UPSTREAM_BASE_URL", "ANTHROPIC_PROXY_BASE_URL", "UPSTREAM_API_KEY", "OPENROUTER_API_KEY",
                     "UPSTREAM_API_KEY_PASSTHROUGH", "ANTHROPIC_PROXY_BIND", "PORT", "COMPLETION_MODEL", "REASONING_MODEL",
-                    "ANTHROPIC_PROXY_MODEL_MAP", "ANTHROPIC_PROXY_SYSTEM_PROMPT_IGNORE_TERMS", "DEBUG", "VERBOSE", "RUST_LOG" };
+                    "ANTHROPIC_PROXY_MODEL_MAP", "ANTHROPIC_PROXY_SYSTEM_PROMPT_IGNORE_TERMS", "DEBUG", "VERBOSE", "RUST_LOG",
+                    "ANTHROPIC_PROXY_ALLOW_LAN", "ANTHROPIC_PROXY_CLIENT_TOKEN", "UPSTREAM_SHARE_KEY_WITH_FALLBACKS",
+                    "UPSTREAM_RETRY_POSTS", "UPSTREAM_HTTP_WARNING_ACKNOWLEDGED" };
                 foreach (string name in variables) info.EnvironmentVariables.Remove(name);
                 info.EnvironmentVariables["UPSTREAM_BASE_URL"] = settings.Upstream.Trim();
                 info.EnvironmentVariables["UPSTREAM_API_KEY"] = settings.GetKey();
                 info.EnvironmentVariables["UPSTREAM_API_KEY_PASSTHROUGH"] = settings.Passthrough ? "true" : "false";
+                info.EnvironmentVariables["ANTHROPIC_PROXY_ALLOW_LAN"] = settings.AllowLan ? "true" : "false";
+                info.EnvironmentVariables["ANTHROPIC_PROXY_CLIENT_TOKEN"] = settings.GetClientToken();
+                info.EnvironmentVariables["UPSTREAM_SHARE_KEY_WITH_FALLBACKS"] = settings.SharedKeyUpstreams == Settings.UpstreamUrls(settings.Upstream) ? "true" : "false";
+                info.EnvironmentVariables["UPSTREAM_RETRY_POSTS"] = settings.RetryPosts ? "true" : "false";
+                info.EnvironmentVariables["UPSTREAM_HTTP_WARNING_ACKNOWLEDGED"] = settings.AcknowledgedHttpUpstreams == Settings.HttpUpstreams(settings.Upstream) ? "true" : "false";
                 info.EnvironmentVariables["ANTHROPIC_PROXY_BIND"] = settings.Bind.Trim();
                 info.EnvironmentVariables["PORT"] = settings.Port.ToString();
                 if (settings.Completion.Trim().Length > 0) info.EnvironmentVariables["COMPLETION_MODEL"] = settings.Completion.Trim();
@@ -403,6 +515,10 @@ namespace AnthropicProxyDesktop
         readonly Controller controller;
         readonly TextBox upstream = new TextBox(), apiKey = new TextBox(), bind = new TextBox(),
             completion = new TextBox(), reasoning = new TextBox(), mapping = new TextBox(), ignore = new TextBox();
+        readonly TextBox clientToken = new TextBox { UseSystemPasswordChar = true };
+        readonly CheckBox allowLan = new CheckBox(), dismissHttp = new CheckBox(), shareKey = new CheckBox(), retryPosts = new CheckBox();
+        readonly Label httpNotice = new Label { AutoSize = true, MaximumSize = new Size(500, 0) };
+        string currentHttpUpstreams = "", currentUpstreamUrls = "";
         readonly NumericUpDown port = new NumericUpDown();
         readonly CheckBox passthrough = new CheckBox(), capture = new CheckBox(), autostart = new CheckBox(), showKey = new CheckBox();
         readonly Button apply = new Button(), toggle = new Button(), statusButton = new Button();
@@ -425,7 +541,8 @@ namespace AnthropicProxyDesktop
         readonly PageSwitcher tabs = new PageSwitcher();
         readonly System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer();
         bool busy, checkingStatus, exitRequested;
-        Task statusRefresh = Task.FromResult(0);
+        Task statusRefresh = Task.FromResult(0), logRefresh = Task.FromResult(0);
+        int processRevision;
         readonly bool automation;
         readonly NotifyIcon tray = new NotifyIcon();
         readonly ContextMenuStrip trayMenu = new ContextMenuStrip();
@@ -527,6 +644,25 @@ namespace AnthropicProxyDesktop
             fields.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 160));
             fields.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
             AddField(fields, "Upstream URLs", MultipleEntries(upstream, "Upstream URLs in failover order"));
+            var httpWarning = new FlowLayoutPanel { AutoSize = true, FlowDirection = FlowDirection.TopDown, WrapContents = false };
+            httpNotice.Text = "Warning • HTTP sends requests and API keys without encryption.";
+            dismissHttp.Text = "Don't warn again for these HTTP URLs"; dismissHttp.AutoSize = true;
+            httpWarning.Controls.Add(httpNotice); httpWarning.Controls.Add(dismissHttp);
+            AddField(fields, "", httpWarning);
+            upstream.TextChanged += delegate {
+                string httpUrls = Settings.HttpUpstreams(upstream.Text);
+                string urls = Settings.UpstreamUrls(upstream.Text);
+                if (currentHttpUpstreams != httpUrls) dismissHttp.Checked = false;
+                if (currentUpstreamUrls != urls) shareKey.Checked = false;
+                currentHttpUpstreams = httpUrls;
+                currentUpstreamUrls = urls;
+                httpWarning.Visible = httpUrls.Length > 0;
+            };
+            dismissHttp.CheckedChanged += delegate { httpNotice.Visible = !dismissHttp.Checked; };
+            shareKey.Text = "Share the API key with these fallback origins"; shareKey.AutoSize = true;
+            retryPosts.Text = "Retry chat requests after an uncertain failure"; retryPosts.AutoSize = true;
+            AddField(fields, "Failover", shareKey);
+            AddField(fields, "", retryPosts);
             AddField(fields, "API key", apiKey); apiKey.UseSystemPasswordChar = true;
             showKey.Text = "Show API key"; showKey.AutoSize = true;
             showKey.CheckedChanged += delegate { apiKey.UseSystemPasswordChar = !showKey.Checked; };
@@ -539,6 +675,10 @@ namespace AnthropicProxyDesktop
             port.Minimum = 1; port.Maximum = 65535; port.Dock = DockStyle.Fill; port.AccessibleName = "Port";
             listener.Controls.Add(bind, 0, 0); listener.Controls.Add(new Label { Text = "Port", AutoSize = true, Margin = new Padding(10, 6, 6, 0) }, 1, 0); listener.Controls.Add(port, 2, 0);
             AddField(fields, "Listen address", listener);
+            allowLan.Text = "Allow connections from other devices"; allowLan.AutoSize = true;
+            AddField(fields, "LAN access", allowLan);
+            AddField(fields, "Proxy client token", clientToken);
+            AddField(fields, "", new Label { Text = "Clients send this token in the X-Proxy-Token header.", AutoSize = true });
             AddField(fields, "Completion model", completion);
             AddField(fields, "Reasoning model", reasoning);
             AddField(fields, "Model mapping", MultipleEntries(mapping, "Model mappings: source=target"));
@@ -615,9 +755,12 @@ namespace AnthropicProxyDesktop
             AcceptButton = apply;
             LoadSettings();
             timer.Interval = 1000;
-            timer.Tick += async delegate { await RefreshStatusAsync(); };
+            timer.Tick += async delegate {
+                if (statusRefresh.IsCompleted) await RefreshStatusAsync();
+                if (logRefresh.IsCompleted) await RefreshLogAsync();
+            };
             tabs.SelectedIndexChanged += async delegate {
-                if (tabs.SelectedIndex == 1) { await statusRefresh; await RefreshStatusAsync(); }
+                if (tabs.SelectedIndex == 1) await RefreshLogAsync();
             };
             Shown += async delegate {
                 ApplyTheme(); timer.Start();
@@ -736,6 +879,10 @@ namespace AnthropicProxyDesktop
             settings.Validate();
             string key = settings.GetKey();
             upstream.Text = settings.Upstream; apiKey.Text = key; bind.Text = settings.Bind;
+            clientToken.Text = settings.GetClientToken(); allowLan.Checked = settings.AllowLan;
+            dismissHttp.Checked = currentHttpUpstreams.Length > 0 && settings.AcknowledgedHttpUpstreams == currentHttpUpstreams;
+            shareKey.Checked = currentUpstreamUrls.Length > 0 && settings.SharedKeyUpstreams == currentUpstreamUrls;
+            retryPosts.Checked = settings.RetryPosts;
             port.Value = settings.Port; completion.Text = settings.Completion;
             reasoning.Text = settings.Reasoning; mapping.Text = settings.ModelMap; ignore.Text = settings.IgnoreTerms;
             passthrough.Checked = settings.Passthrough; capture.Checked = settings.CaptureBodies; debug.Checked = settings.Debug;
@@ -760,6 +907,7 @@ namespace AnthropicProxyDesktop
         string Fingerprint()
         {
             string data = new JavaScriptSerializer().Serialize(new[] { upstream.Text, apiKey.Text, bind.Text, port.Value.ToString(),
+                clientToken.Text, allowLan.Checked.ToString(), dismissHttp.Checked.ToString(), shareKey.Checked.ToString(), retryPosts.Checked.ToString(),
                 completion.Text, reasoning.Text, mapping.Text, ignore.Text, passthrough.Checked.ToString(), capture.Checked.ToString(), debug.Checked.ToString(), background.Checked.ToString(), noEnvFile.Checked.ToString(), configFile.Text, pidFile.Text, logFile.Text });
             using (var hash = SHA256.Create()) return Convert.ToBase64String(hash.ComputeHash(Encoding.UTF8.GetBytes(data)));
         }
@@ -809,13 +957,21 @@ namespace AnthropicProxyDesktop
                 return dialog.ShowDialog(this) == DialogResult.OK ? input.Text : null;
             }
         }
+        internal bool HttpWarningVisible { get { return httpNotice.Visible; } }
+        internal CheckBox DismissHttpWarning { get { return dismissHttp; } }
+        internal TextBox UpstreamField { get { return upstream; } }
         internal Settings ReadSettings()
         {
             var settings = new Settings { Upstream = upstream.Text.Trim(), Bind = bind.Text.Trim(), Port = (int)port.Value,
                 Completion = completion.Text, Reasoning = reasoning.Text, ModelMap = mapping.Text, IgnoreTerms = ignore.Text,
                 Passthrough = passthrough.Checked, CaptureBodies = capture.Checked, Debug = debug.Checked,
                 Background = background.Checked, NoEnvFile = noEnvFile.Checked, ConfigFile = configFile.Text.Trim(), PidFile = pidFile.Text.Trim(), LogFile = logFile.Text.Trim() };
-            settings.SetKey(apiKey.Text); settings.Validate(); return settings;
+            settings.AllowLan = allowLan.Checked;
+            settings.AcknowledgedHttpUpstreams = dismissHttp.Checked ? currentHttpUpstreams : "";
+            settings.SharedKeyUpstreams = shareKey.Checked ? currentUpstreamUrls : "";
+            settings.RetryPosts = retryPosts.Checked;
+            settings.SetKey(apiKey.Text); settings.SetClientToken(clientToken.Text);
+            settings.Validate(); return settings;
         }
         internal async Task ApplyAsync()
         {
@@ -830,16 +986,7 @@ namespace AnthropicProxyDesktop
                 if (requestedAutostart == true && !settings.Background) throw new Exception("Autostart requires background mode. Enable Keep running after closing this window.");
                 warningMessage = "";
                 string profileName = ProfileStore.Name(profileNames.Text);
-                await statusRefresh;
-                var library = await Task.Run(delegate {
-                    controller.Profiles.Save(profileName, settings);
-                    controller.Save(settings);
-                    bool running = controller.IsRunning();
-                    if (running) controller.Stop();
-                    if (running) controller.Start(settings);
-                    if (changeAutostart) controller.SetAutostart(requestedAutostart.Value);
-                    return controller.Profiles.Read();
-                });
+                var library = await Task.Run(() => controller.Apply(profileName, settings, changeAutostart ? requestedAutostart : null));
                 if (IsDisposed) return;
                 if (changeAutostart) appliedAutostart = requestedAutostart;
                 DisplayProfiles(library, library.Selected); loadedFingerprint = Fingerprint();
@@ -847,6 +994,7 @@ namespace AnthropicProxyDesktop
             }
             catch (Exception error) { ReportError("Could not apply settings.", error); }
             finally { SetBusy(false); }
+            await statusRefresh;
             await RefreshStatusAsync();
         }
         internal Task StartSavedAsync() { return RunProxyActionAsync(true); }
@@ -860,7 +1008,6 @@ namespace AnthropicProxyDesktop
             SetIndicator(indicator, start ? "Starting proxy…" : "Stopping proxy…");
             bool succeeded = false;
             try {
-                await statusRefresh;
                 await Task.Run(delegate {
                     if (start) {
                         if (!File.Exists(controller.SettingsPath)) throw new InvalidOperationException("Choose Apply to save your settings before starting.");
@@ -878,6 +1025,7 @@ namespace AnthropicProxyDesktop
             } finally {
                 SetBusy(false);
             }
+            await statusRefresh;
             await RefreshStatusAsync();
             return succeeded;
         }
@@ -886,7 +1034,7 @@ namespace AnthropicProxyDesktop
             if (busy || IsDisposed) return;
             SetBusy(true);
             try {
-                await statusRefresh;
+                await logRefresh;
                 await Task.Run(() => controller.ClearLogs());
                 cachedLogPath = null;
                 diagnostics = "";
@@ -895,10 +1043,12 @@ namespace AnthropicProxyDesktop
             } catch (Exception error) { ReportError("Could not clear logs.", error); }
             finally { SetBusy(false); }
             await RefreshStatusAsync();
+            await RefreshLogAsync();
         }
         void SetBusy(bool value)
         {
             busy = value;
+            if (value) processRevision++;
             if (IsDisposed) return;
             // The editable profile name stays available like the other form fields.
             // Disabling a WinForms autocomplete ComboBox can reset its typed text.
@@ -922,7 +1072,7 @@ namespace AnthropicProxyDesktop
         internal Task RefreshStatusAsync()
         {
             if (busy || IsDisposed) return Task.FromResult(0);
-            if (statusRefresh.IsCompleted) statusRefresh = UpdateStatusAsync(Visible && tabs.SelectedIndex == 1);
+            if (statusRefresh.IsCompleted) statusRefresh = UpdateStatusAsync(processRevision);
             return statusRefresh;
         }
         void ReadChangedLog()
@@ -941,35 +1091,43 @@ namespace AnthropicProxyDesktop
             cachedLogLength = length;
             cachedLogWrite = written;
         }
-        async Task UpdateStatusAsync(bool showLogs)
+        async Task UpdateStatusAsync(int revision)
         {
             try {
-                var state = await Task.Run(delegate {
-                    bool active = controller.IsRunning();
-                    Exception problem = null;
-                    if (active || showLogs) {
-                        try { ReadChangedLog(); }
-                        catch (IOException error) { problem = error; }
-                        catch (UnauthorizedAccessException error) { problem = error; }
-                    }
-                    return new { Active = active, LogWarning = active && cachedLogWarning, LogError = problem, Log = cachedLog };
-                });
-                if (IsDisposed || busy) return;
-                running = state.Active;
-                logWarning = state.LogWarning;
+                bool active = await Task.Run(() => controller.IsRunning());
+                if (IsDisposed || busy || revision != processRevision) return;
+                running = active;
+                if (!running) logWarning = false;
                 statusError = "";
-                string newLogError = state.LogError == null ? "" : state.LogError.Message;
-                if (newLogError != logError && state.LogError != null)
-                    RecordDiagnostic("Could not read the proxy log.", state.LogError);
-                logError = newLogError;
-                if (showLogs && tabs.SelectedIndex == 1) RenderLogs(state.Log);
                 RenderStatus();
             } catch (Exception error) {
-                if (IsDisposed || busy) return;
+                if (IsDisposed || busy || revision != processRevision) return;
                 if (statusError != error.Message) RecordDiagnostic("Could not check the proxy status.", error);
                 statusError = error.Message;
                 RenderStatus();
             }
+        }
+        internal Task RefreshLogAsync()
+        {
+            bool showLogs = !IsDisposed && Visible && tabs.SelectedIndex == 1;
+            if (IsDisposed || busy || (!running && !showLogs)) return Task.FromResult(0);
+            if (logRefresh.IsCompleted) logRefresh = UpdateLogAsync(showLogs, processRevision);
+            return logRefresh;
+        }
+        async Task UpdateLogAsync(bool showLogs, int revision)
+        {
+            try {
+                await Task.Run(() => ReadChangedLog());
+                if (IsDisposed || busy || revision != processRevision) return;
+                logWarning = running && cachedLogWarning;
+                logError = "";
+            } catch (Exception error) {
+                if (IsDisposed || busy || revision != processRevision) return;
+                if (logError != error.Message) RecordDiagnostic("Could not read the proxy log.", error);
+                logError = error.Message;
+            }
+            if (showLogs && tabs.SelectedIndex == 1) RenderLogs(cachedLog);
+            RenderStatus();
         }
         void RenderStatus()
         {
@@ -1050,6 +1208,7 @@ namespace AnthropicProxyDesktop
             Color fore = contrast ? SystemColors.WindowText : dark ? Color.FromArgb(238, 238, 238) : Color.FromArgb(30, 30, 30);
             Color input = contrast ? SystemColors.Window : dark ? Color.FromArgb(43, 43, 43) : Color.White;
             ThemeControl(this, back, fore, input, dark, contrast);
+            httpNotice.ForeColor = contrast ? SystemColors.WindowText : dark ? Color.Orange : Color.DarkOrange;
             SetIndicator(indicator, status.Text);
             trayMenu.BackColor = input; trayMenu.ForeColor = fore;
             foreach (ToolStripItem item in trayMenu.Items) { item.BackColor = input; item.ForeColor = fore; }
@@ -1096,6 +1255,8 @@ namespace AnthropicProxyDesktop
             Show();
             await statusRefresh;
             await RefreshStatusAsync();
+            await logRefresh;
+            await RefreshLogAsync();
             Application.DoEvents();
             using (var image = new Bitmap(Width, Height)) { DrawToBitmap(image, new Rectangle(0, 0, Width, Height)); image.Save(file); }
         }
@@ -1127,10 +1288,10 @@ namespace AnthropicProxyDesktop
                 if (args.Length > 0 && args[0] == "--installer-preview") { DesktopTests.PreviewInstaller(args[1], args[2]); return 0; }
                 if (args.Length > 0 && args[0] == "--self-test") { DesktopTests.Run(args.Skip(1).ToArray()); return 0; }
                 var controller = new Controller(DataDirectory, Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "anthropic-proxy.exe"));
-                if (args.Contains("--uninstall")) { controller.Stop(); controller.SetAutostart(false); return 0; }
-                if (args.Contains("--autostart"))
-                {
-                    if (!Task.Run(() => controller.AutoStart()).GetAwaiter().GetResult()) return 0;
+                if (args.Contains("--uninstall")) {
+                    try { controller.Stop(); }
+                    finally { controller.SetAutostart(false); }
+                    return 0;
                 }
                 bool created;
                 using (var mutex = new Mutex(true, @"Local\AnthropicProxySettings", out created))
@@ -1139,6 +1300,7 @@ namespace AnthropicProxyDesktop
                         if (!args.Contains("--autostart")) { var window = MainWindow.FindWindow(null, "Anthropic-Proxy-RS-Win"); if (window != IntPtr.Zero) MainWindow.PostMessage(window, MainWindow.ShowMessage, IntPtr.Zero, IntPtr.Zero); }
                         return 0;
                     }
+                    if (args.Contains("--autostart") && !Task.Run(() => controller.AutoStart()).GetAwaiter().GetResult()) return 0;
                     Application.Run(new MainWindow(controller, false, args.Contains("--autostart")));
                 }
                 return 0;

@@ -97,6 +97,11 @@ namespace AnthropicProxyDesktop
             var serializer = new JavaScriptSerializer();
             var fields = serializer.Deserialize<Dictionary<string, object>>(serializer.Serialize(settings));
             fields.Remove("Secret");
+            fields.Remove("ClientTokenSecret");
+            fields.Remove("AcknowledgedHttpUpstreams");
+            fields.Remove("SharedKeyUpstreams");
+            fields.Remove("AllowLan");
+            fields.Remove("RetryPosts");
             if (includeKey) fields["ApiKey"] = settings.GetKey();
             // Runtime paths are local to the selected machine; values are retained for review on import.
             File.WriteAllText(file, serializer.Serialize(fields), new UTF8Encoding(false));
@@ -120,6 +125,16 @@ namespace AnthropicProxyDesktop
                 catch (System.Security.Cryptography.CryptographicException) { throw new Exception("This file's API key belongs to another Windows account. Import a .env file or remove the encrypted Secret field and enter the key again."); }
             }
             else settings = FromEnvironment(text);
+            settings.ClientTokenSecret = "";
+            settings.AcknowledgedHttpUpstreams = "";
+            settings.SharedKeyUpstreams = "";
+            settings.AllowLan = false;
+            settings.RetryPosts = false;
+            System.Net.IPAddress listenAddress;
+            bool loopback = System.Net.IPAddress.TryParse((settings.Bind ?? "").Trim().Trim('[', ']'), out listenAddress)
+                ? System.Net.IPAddress.IsLoopback(listenAddress)
+                : String.Equals(settings.Bind, "localhost", StringComparison.OrdinalIgnoreCase);
+            if (!loopback) settings.Bind = "127.0.0.1";
             if (!String.IsNullOrEmpty(settings.ConfigFile) && !File.Exists(settings.ConfigFile)) settings.ConfigFile = "";
             settings.Validate();
             string name = Path.GetFileNameWithoutExtension(file).Trim('.').Trim();
