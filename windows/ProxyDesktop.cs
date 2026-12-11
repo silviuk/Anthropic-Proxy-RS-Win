@@ -306,9 +306,13 @@ namespace AnthropicProxyDesktop
             bool accessViolation = exitCode == unchecked((int)0xC0000005) ||
                 details.IndexOf("0xc0000005", StringComparison.OrdinalIgnoreCase) >= 0;
             if (previousLog != null) {
-                string log = ReadLog();
-                if (log.StartsWith(previousLog, StringComparison.Ordinal)) log = log.Substring(previousLog.Length);
-                if (!String.IsNullOrWhiteSpace(log)) details = (details + Environment.NewLine + log).Trim();
+                try {
+                    string log = ReadLog();
+                    if (log.StartsWith(previousLog, StringComparison.Ordinal)) log = log.Substring(previousLog.Length);
+                    if (!String.IsNullOrWhiteSpace(log)) details = (details + Environment.NewLine + log).Trim();
+                } catch (Exception error) when (error is IOException || error is UnauthorizedAccessException) {
+                    details = (details + Environment.NewLine + "Could not read the startup log: " + error.Message).Trim();
+                }
             }
             if (details.Length == 0) details = "No new diagnostic output was recorded. Open Logs to inspect proxy activity.";
             string reason = accessViolation ? "Windows access violation 0xC0000005" : "exit code " + exitCode;

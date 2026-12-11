@@ -54,7 +54,8 @@ fn main() -> anyhow::Result<()> {
         }
     }
 
-    let runtime = tokio::runtime::Runtime::new().context("Could not initialize the async runtime")?;
+    let runtime =
+        tokio::runtime::Runtime::new().context("Could not initialize the async runtime")?;
     runtime.block_on(async_main(cli))
 }
 
