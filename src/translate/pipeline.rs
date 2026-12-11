@@ -1,7 +1,7 @@
 use crate::error::{ProxyError, ProxyResult};
 use crate::models::{anthropic, openai};
 use crate::translate::core;
-use serde_json::{json, Value};
+use serde_json::Value;
 use std::collections::BTreeMap;
 
 pub struct TranslationPolicy {
@@ -20,35 +20,26 @@ pub fn translate_request(
     let mut openai_messages = Vec::new();
 
     if let Some(system) = req.system {
-        match system {
-            anthropic::SystemPrompt::Single(text) => {
-                openai_messages.push(openai::Message {
-                    role: "system".to_string(),
-                    content: Some(openai::MessageContent::Text(sanitize_prompt(
-                        text,
-                        &policy.ignore_terms,
-                    ))),
-                    reasoning_content: None,
-                    tool_calls: None,
-                    tool_call_id: None,
-                    name: None,
-                });
-            }
+        let sections = match system {
+            anthropic::SystemPrompt::Single(text) => vec![text],
             anthropic::SystemPrompt::Multiple(messages) => {
-                for msg in messages {
-                    openai_messages.push(openai::Message {
-                        role: "system".to_string(),
-                        content: Some(openai::MessageContent::Text(sanitize_prompt(
-                            msg.text,
-                            &policy.ignore_terms,
-                        ))),
-                        reasoning_content: None,
-                        tool_calls: None,
-                        tool_call_id: None,
-                        name: None,
-                    });
-                }
+                messages.into_iter().map(|message| message.text).collect()
             }
+        };
+        if !sections.is_empty() {
+            let text = sections
+                .into_iter()
+                .map(|section| sanitize_prompt(section, &policy.ignore_terms))
+                .collect::<Vec<_>>()
+                .join("\n\n");
+            openai_messages.push(openai::Message {
+                role: "system".to_string(),
+                content: Some(openai::MessageContent::Text(text)),
+                reasoning_content: None,
+                tool_calls: None,
+                tool_call_id: None,
+                name: None,
+            });
         }
     }
 
@@ -110,8 +101,13 @@ pub fn translate_response(
 
     if let Some(tool_calls) = &choice.message.tool_calls {
         for tool_call in tool_calls {
+            let invalid_args =
+                || ProxyError::Upstream("Upstream returned invalid tool-call data.".into());
             let input: Value =
-                serde_json::from_str(&tool_call.function.arguments).unwrap_or_else(|_| json!({}));
+                serde_json::from_str(&tool_call.function.arguments).map_err(|_| invalid_args())?;
+            if !input.is_object() {
+                return Err(invalid_args());
+            }
 
             content.push(anthropic::ResponseContent::ToolUse {
                 content_type: "tool_use".to_string(),
@@ -196,21 +192,18 @@ fn select_model(req: &anthropic::AnthropicRequest, policy: &TranslationPolicy) -
 
 fn sanitize_prompt(text: String, terms: &[String]) -> String {
     let mut sanitized = text;
-    let mut removed = Vec::new();
+    let mut removed = 0;
 
     for term in terms {
         let next = core::remove_term(&sanitized, term);
         if next != sanitized {
             sanitized = next;
-            removed.push(term.clone());
+            removed += 1;
         }
     }
 
-    if !removed.is_empty() {
-        tracing::debug!(
-            "Removed configured system prompt terms for upstream compatibility: {}",
-            removed.join("; ")
-        );
+    if removed > 0 {
+        tracing::debug!(removed, "Removed configured terms from the system prompt");
     }
 
     sanitized
@@ -593,7 +586,7 @@ mod tests {
             .iter()
             .filter(|m| m.role == "system")
             .collect();
-        assert_eq!(system_msgs.len(), 2);
+        assert_eq!(system_msgs.len(), 1);
     }
 
     #[test]
