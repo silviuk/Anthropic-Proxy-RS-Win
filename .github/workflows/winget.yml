@@ -1,6 +1,8 @@
 name: WinGet release validation
 on:
   workflow_dispatch:
+  push:
+    branches: [ci/winget-1.6.0]
 permissions:
   contents: read
 jobs:
@@ -13,8 +15,8 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Path dist -Force | Out-Null
-          Invoke-WebRequest 'https://github.com/silviuk/Anthropic-Proxy-RS-Win/releases/download/windows-v1.5.0-1/Anthropic-Proxy-RS-Win-1.5.0-Setup.exe' -OutFile dist/Anthropic-Proxy-RS-Win-1.5.0-Setup.exe
-          python packaging/create-winget.py dist/Anthropic-Proxy-RS-Win-1.5.0-Setup.exe
+          Invoke-WebRequest 'https://github.com/silviuk/Anthropic-Proxy-RS-Win/releases/download/windows-v1.6.0-1/Anthropic-Proxy-RS-Win-1.6.0-Setup.exe' -OutFile dist/Anthropic-Proxy-RS-Win-1.6.0-Setup.exe
+          python packaging/create-winget.py dist/Anthropic-Proxy-RS-Win-1.6.0-Setup.exe --version 1.6.0
       - name: Prepare Microsoft's WinGet client
         shell: pwsh
         run: |
@@ -31,7 +33,7 @@ jobs:
         timeout-minutes: 2
         shell: pwsh
         run: |
-          winget validate --manifest dist/winget/1.5.0 --disable-interactivity
+          winget validate --manifest dist/winget/1.6.0 --disable-interactivity
           if ($LASTEXITCODE -ne 0) { throw 'WinGet manifest validation failed.' }
       - name: Install the published package
         timeout-minutes: 4
@@ -39,7 +41,7 @@ jobs:
         run: |
           # This disposable runner tests the community package, not the Store catalog.
           winget source remove --name msstore --disable-interactivity
-          winget install --manifest dist/winget/1.5.0 --silent --scope user --accept-package-agreements --accept-source-agreements --disable-interactivity --verbose-logs
+          winget install --manifest dist/winget/1.6.0 --silent --scope user --accept-package-agreements --accept-source-agreements --disable-interactivity --verbose-logs
           if ($LASTEXITCODE -ne 0) { throw 'WinGet package installation failed.' }
           $app = Join-Path $env:LOCALAPPDATA 'Programs/Anthropic-Proxy-RS-Win/anthropic-proxy.exe'
           & $app --version
