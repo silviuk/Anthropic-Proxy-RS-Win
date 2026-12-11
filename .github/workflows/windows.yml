@@ -137,3 +137,52 @@ jobs:
             release/*.zip
             release/*-Setup.exe
             release/*.msix
+
+  release:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: provenance
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Check for a version change
+        id: version
+        env:
+          BEFORE: ${{ github.event.before }}
+        run: |
+          version=$(sed -n 's/^version = "\([0-9][0-9.]*\)"$/\1/p' Cargo.toml)
+          previous=$(git show "$BEFORE:Cargo.toml" | sed -n 's/^version = "\([0-9][0-9.]*\)"$/\1/p')
+          test -n "$version" && test -n "$previous"
+          if [[ "$version" != "$previous" ]]; then
+            echo "tag=windows-v$version-1" >> "$GITHUB_OUTPUT"
+            echo "number=$version" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/download-artifact@v4
+        if: steps.version.outputs.tag != ''
+        with:
+          name: anthropic-proxy-windows-x64
+          path: release
+      - uses: actions/download-artifact@v4
+        if: steps.version.outputs.tag != ''
+        with:
+          name: store-msix-package
+          path: release
+      - name: Publish the tested Windows packages
+        if: steps.version.outputs.tag != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.version.outputs.tag }}
+          VERSION: ${{ steps.version.outputs.number }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release $TAG already exists. Its installer checksum is immutable."
+            exit 0
+          fi
+          (cd release && for file in *.msix; do sha256sum "$file" > "$file.sha256"; done)
+          gh release create "$TAG" --target "$GITHUB_SHA" \
+            --title "Anthropic-Proxy-RS-Win $VERSION" \
+            --notes 'Native Windows app and packaging by Silviu Vlasceanu. Based on anthropic-proxy-rs by Ivan Zakutnii (m0n0x41d). The EXE installer is unsigned. The unsigned MSIX is the Microsoft Store submission package.' \
+            release/*
