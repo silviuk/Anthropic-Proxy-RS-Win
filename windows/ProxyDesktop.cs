@@ -16,7 +16,7 @@ using Microsoft.Win32;
 
 [assembly: System.Runtime.Versioning.TargetFramework(".NETFramework,Version=v4.8", FrameworkDisplayName = ".NET Framework 4.8")]
 [assembly: System.Reflection.AssemblyTitle("Anthropic-Proxy-RS-Win")]
-[assembly: System.Reflection.AssemblyVersion("1.5.6.0")]
+[assembly: System.Reflection.AssemblyVersion("1.5.7.0")]
 
 namespace AnthropicProxyDesktop
 {
@@ -329,10 +329,11 @@ namespace AnthropicProxyDesktop
                 return output.GetAwaiter().GetResult();
             }
         }
-        internal string ReadLog()
+        internal string ReadLog() { return ReadLog(LogPath); }
+        internal static string ReadLog(string path)
         {
-            if (!File.Exists(LogPath)) return "No logs yet. Start the proxy to see its activity here.";
-            using (FileStream stream = new FileStream(LogPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+            if (!File.Exists(path)) return "No logs yet. Start the proxy to see its activity here.";
+            using (FileStream stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
             {
                 bool tail = stream.Length > 262144;
                 if (tail) stream.Seek(-262144, SeekOrigin.End);
@@ -410,13 +411,16 @@ namespace AnthropicProxyDesktop
         readonly CheckBox debug = new CheckBox(), background = new CheckBox(), noEnvFile = new CheckBox();
         readonly TextBox configFile = new TextBox(), pidFile = new TextBox(), logFile = new TextBox();
         string warningMessage = "";
+        string operationError = "", statusError = "", logError = "", notice = "";
         string autostartWarning = "";
+        bool running, logWarning;
+        string diagnostics = "", checkNote = "";
         bool? appliedAutostart;
         bool loadingAutostart;
-        internal enum State { Running, Stopped, Warning }
+        internal enum State { Running, Stopped, Warning, Error }
         State indicator = State.Stopped;
         string loadedFingerprint = "";
-        readonly Label status = new Label(), feedback = new Label();
+        readonly Label status = new Label();
         readonly RichTextBox logs = new RichTextBox();
         readonly PageSwitcher tabs = new PageSwitcher();
         readonly System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer();
@@ -435,7 +439,10 @@ namespace AnthropicProxyDesktop
         internal bool TrayVisible { get { return tray.Visible && tray.Icon != null; } }
         bool? lastDark;
         bool lastHighContrast;
-        string lastLog = "";
+        string cachedLogPath, cachedLog = "", renderedLog, renderedDiagnostics;
+        long cachedLogLength;
+        DateTime cachedLogWrite;
+        bool cachedLogWarning;
         internal bool? ThemeOverride;
 
         [DllImport("dwmapi.dll")] static extern int DwmSetWindowAttribute(IntPtr window, int attribute, ref int value, int size);
@@ -449,11 +456,11 @@ namespace AnthropicProxyDesktop
             Icon = System.Drawing.Icon.ExtractAssociatedIcon(Application.ExecutablePath);
             tray.Icon = Icon; tray.Text = "Anthropic-Proxy-RS-Win — Stopped"; tray.ContextMenuStrip = trayMenu;
             var openSettings = new ToolStripMenuItem("Show settings"); openSettings.Click += delegate { ShowSettingsWindow(); };
-            var viewLogs = new ToolStripMenuItem("View logs"); viewLogs.Click += delegate { tabs.SelectedIndex = 1; RefreshLogs(); ShowSettingsWindow(); };
+            var viewLogs = new ToolStripMenuItem("View logs"); viewLogs.Click += delegate { ShowSettingsWindow(); tabs.SelectedIndex = 1; };
             var exit = new ToolStripMenuItem("Exit and stop proxy");
             trayStart.Click += async delegate { await StartSavedAsync(); };
             trayStop.Click += async delegate { await StopAsync(); };
-            exit.Click += async delegate { await StopAsync(); if (!controller.IsRunning()) { exitRequested = true; Close(); } };
+            exit.Click += async delegate { if (await StopAsync()) { exitRequested = true; Close(); } };
             trayMenu.Items.AddRange(new ToolStripItem[] { trayState, new ToolStripSeparator(), openSettings, viewLogs, trayStart, trayStop, new ToolStripSeparator(), exit });
             tray.DoubleClick += delegate { ShowSettingsWindow(); }; tray.Visible = true;
             Font = new Font("Segoe UI", 10);
@@ -463,11 +470,10 @@ namespace AnthropicProxyDesktop
             ClientSize = new Size(800, Math.Min(810, Math.Max(620, area.Height - 80)));
             MinimumSize = new Size(700, 660);
             StartPosition = FormStartPosition.CenterScreen;
-            var root = new TableLayoutPanel { Dock = DockStyle.Fill, Padding = new Padding(20), ColumnCount = 1, RowCount = 5 };
+            var root = new TableLayoutPanel { Dock = DockStyle.Fill, Padding = new Padding(20), ColumnCount = 1, RowCount = 4 };
             root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
             root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
             root.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-            root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
             root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
             var title = new Label { Text = "Anthropic-Proxy-RS-Win", AutoSize = true, Font = new Font("Segoe UI", 20, FontStyle.Bold), Margin = new Padding(0, 0, 0, 8) };
             root.Controls.Add(title, 0, 0);
@@ -502,8 +508,11 @@ namespace AnthropicProxyDesktop
                     using (var file = new SaveFileDialog { Title = "Export settings", Filter = "JSON settings (*.json)|*.json", DefaultExt = "json", FileName = "proxy-settings.json", OverwritePrompt = true })
                         if (file.ShowDialog(this) == DialogResult.OK) {
                             ProfileStore.Export(file.FileName, ReadSettings(), options.IncludeKey.Checked);
-                            feedback.Text = options.IncludeKey.Checked ? "Exported with API key: don't share with others" : "Exported settings without the API key.";
-                            if (options.IncludeKey.Checked) warningMessage = "Export contains an API key: don't share with others";
+                            ReportSuccess("Settings exported.");
+                            if (options.IncludeKey.Checked) {
+                                warningMessage = "Export contains an API key. Don't share with others.";
+                                RenderStatus();
+                            }
                         }
                 }
             }); };
@@ -551,30 +560,35 @@ namespace AnthropicProxyDesktop
             AddField(fields, "PID file (--pid-file)", FileSetting(pidFile, false));
             AddField(fields, "Log file (--log-file)", FileSetting(logFile, false));
             var help = new Button { Text = "Show command-line help (--help)", AutoSize = true };
-            help.Click += delegate { TryAction(delegate { using (var dialog = new Form { Text = "Command-line help", Size = new Size(730, 550), StartPosition = FormStartPosition.CenterParent }) {
-                dialog.Controls.Add(new TextBox { Multiline = true, ReadOnly = true, ScrollBars = ScrollBars.Both, WordWrap = false, Dock = DockStyle.Fill, Font = new Font("Consolas", 10), Text = controller.Help() });
-                ApplyDialogTheme(dialog); dialog.ShowDialog(this);
-            } }); };
+            help.Click += async delegate {
+                help.Enabled = false;
+                try {
+                    string text = await Task.Run(() => controller.Help());
+                    if (IsDisposed) return;
+                    using (var dialog = new Form { Text = "Command-line help", Size = new Size(730, 550), StartPosition = FormStartPosition.CenterParent }) {
+                        dialog.Controls.Add(new TextBox { Multiline = true, ReadOnly = true, ScrollBars = ScrollBars.Both, WordWrap = false, Dock = DockStyle.Fill, Font = new Font("Consolas", 10), Text = text });
+                        ApplyDialogTheme(dialog); dialog.ShowDialog(this);
+                    }
+                } catch (Exception error) { ReportError("Could not load command-line help.", error); }
+                finally { if (!IsDisposed) help.Enabled = true; }
+            };
             AddField(fields, "Help and version", help);
             AddField(fields, "", new Label { Text = "Includes prompts, responses and streamed content. Saved locally.\nOff by default. Apply restarts a running proxy.", AutoSize = true, MaximumSize = new Size(450, 0) });
             settingsTab.Controls.Add(fields);
 
             var logLayout = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 3 };
             logLayout.RowStyles.Add(new RowStyle(SizeType.AutoSize)); logLayout.RowStyles.Add(new RowStyle(SizeType.Percent, 100)); logLayout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-            logLayout.Controls.Add(new Label { Text = "Live activity • Body logging is controlled in Settings.", AutoSize = true, Margin = new Padding(0, 0, 0, 8) }, 0, 0);
+            logLayout.Controls.Add(new Label { Text = "Proxy activity and app diagnostics. Body logging is controlled in Settings.", AutoSize = true, Margin = new Padding(0, 0, 0, 8) }, 0, 0);
             logs.Dock = DockStyle.Fill; logs.ReadOnly = true; logs.Font = new Font("Consolas", 9); logs.WordWrap = false; logs.DetectUrls = false; logs.AccessibleName = "Request and response logs";
             logLayout.Controls.Add(logs, 0, 1);
             var logButtons = new FlowLayoutPanel { Dock = DockStyle.Fill, AutoSize = true, Margin = new Padding(0, 8, 0, 0) };
             var clear = new Button { Text = "Clear logs", AutoSize = true };
-            clear.Click += delegate { TryAction(delegate { controller.ClearLogs(); warningMessage = ""; RefreshLogs(); }); };
+            clear.Click += async delegate { await ClearLogsAsync(); };
             var open = new Button { Text = "Open log folder", AutoSize = true };
             open.Click += delegate { TryAction(delegate { Process.Start(new ProcessStartInfo("explorer.exe", Controller.Quote(controller.DirectoryPath)) { UseShellExecute = true }); }); };
             logButtons.Controls.Add(clear); logButtons.Controls.Add(open);
             logLayout.Controls.Add(logButtons, 0, 2); logTab.Controls.Add(logLayout);
             root.Controls.Add(tabs, 0, 2);
-            feedback.AutoSize = true; feedback.MaximumSize = new Size(700, 0); feedback.Margin = new Padding(0, 10, 0, 6);
-            feedback.Text = "API keys are encrypted for your Windows account. Apply settings to change the running proxy.";
-            root.Controls.Add(feedback, 0, 3);
             var actions = new FlowLayoutPanel { Dock = DockStyle.Fill, AutoSize = true, Margin = new Padding(0, 8, 0, 0) };
             apply.Text = "Apply"; toggle.Text = "Start"; statusButton.Text = "Status";
             foreach (Button button in new[] { apply, toggle, statusButton }) { button.AutoSize = true; button.Padding = new Padding(8, 5, 8, 5); actions.Controls.Add(button); }
@@ -597,12 +611,14 @@ namespace AnthropicProxyDesktop
             about.Controls.Add(github); about.Controls.Add(fork);
             foreach (Label label in about.Controls) { label.Dock = DockStyle.Fill; label.TextAlign = ContentAlignment.MiddleRight; }
             footer.Controls.Add(about, 1, 2);
-            root.Controls.Add(footer, 0, 4); Controls.Add(root);
+            root.Controls.Add(footer, 0, 3); Controls.Add(root);
             AcceptButton = apply;
             LoadSettings();
             timer.Interval = 1000;
-            timer.Tick += async delegate { ApplyTheme(); if (tabs.SelectedIndex == 1) RefreshLogs(); await RefreshStatusAsync(); };
-            tabs.SelectedIndexChanged += delegate { RefreshLogs(); };
+            timer.Tick += async delegate { await RefreshStatusAsync(); };
+            tabs.SelectedIndexChanged += async delegate {
+                if (tabs.SelectedIndex == 1) { await statusRefresh; await RefreshStatusAsync(); }
+            };
             Shown += async delegate {
                 ApplyTheme(); timer.Start();
                 if (startHidden) { Hide(); ShowInTaskbar = false; }
@@ -610,9 +626,15 @@ namespace AnthropicProxyDesktop
                 await RefreshStatusAsync();
             };
             Resize += delegate { if (WindowState == FormWindowState.Minimized) { Hide(); ShowInTaskbar = false; } };
-            FormClosing += delegate(object sender, FormClosingEventArgs args) {
-                if (!automation && !exitRequested && args.CloseReason == CloseReason.UserClosing && !controller.HasForeground) {
-                    args.Cancel = true; Hide(); ShowInTaskbar = false;
+            FormClosing += async delegate(object sender, FormClosingEventArgs args) {
+                if (automation || exitRequested || args.CloseReason != CloseReason.UserClosing) return;
+                args.Cancel = true;
+                if (busy) return;
+                if (!controller.HasForeground) {
+                    Hide(); ShowInTaskbar = false;
+                } else if (await StopAsync()) {
+                    exitRequested = true;
+                    BeginInvoke(new Action(Close));
                 }
             };
             FormClosed += delegate { timer.Stop(); timer.Dispose(); tray.Visible = false; tray.Dispose(); trayMenu.Dispose(); if (controller.HasForeground) controller.Stop(); };
@@ -621,9 +643,12 @@ namespace AnthropicProxyDesktop
         static void OpenLink(string url) { Process.Start(new ProcessStartInfo(url) { UseShellExecute = true }); }
         internal void SetIndicator(State state, string text)
         {
-            indicator = state; status.Text = text.Length > 180 ? text.Substring(0, 177) + "..." : text;
-            tray.Text = "Anthropic-Proxy-RS-Win — " + state.ToString();
-            trayState.Text = state.ToString();
+            if (indicator != state) {
+                indicator = state;
+                tray.Text = "Anthropic-Proxy-RS-Win — " + state.ToString();
+                trayState.Text = state.ToString();
+            }
+            if (status.Text != text) status.Text = text;
             status.ForeColor = state == State.Warning ? (lastDark == true ? Color.Orange : Color.DarkOrange) :
                 state == State.Running ? (lastDark == true ? Color.LimeGreen : Color.ForestGreen) : (lastDark == true ? Color.Salmon : Color.Firebrick);
             trayState.ForeColor = status.ForeColor;
@@ -632,7 +657,7 @@ namespace AnthropicProxyDesktop
         internal Button StartStopButton { get { return toggle; } }
         internal Button StatusButton { get { return statusButton; } }
         internal Label StatusLabel { get { return status; } }
-        internal string StatusFeedback { get { return feedback.Text; } }
+        internal string LogText { get { return logs.Text; } }
         internal void ApplyDialogTheme(Form dialog)
         {
             ThemeControl(dialog, BackColor, ForeColor, apiKey.BackColor, lastDark == true, SystemInformation.HighContrast);
@@ -700,7 +725,10 @@ namespace AnthropicProxyDesktop
                 autostart.Enabled = true;
                 autostartWarning = "";
             } catch (InvalidOperationException error) {
-                if (!IsDisposed) autostartWarning = ErrorDialog.Summary(error);
+                if (!IsDisposed && autostartWarning.Length == 0) {
+                    autostartWarning = "Windows sign-in startup is unavailable.";
+                    RecordDiagnostic(autostartWarning, error);
+                }
             } finally { loadingAutostart = false; }
         }
         void FillSettings(Settings settings)
@@ -717,9 +745,17 @@ namespace AnthropicProxyDesktop
         }
         void RefreshProfiles(string selected)
         {
-            profileNames.Items.Clear();
-            foreach (string name in controller.Profiles.Read().Profiles.Select(p => p.Name).OrderBy(n => n, StringComparer.CurrentCultureIgnoreCase)) profileNames.Items.Add(name);
-            profileNames.Text = selected;
+            DisplayProfiles(controller.Profiles.Read(), selected);
+        }
+        void DisplayProfiles(ProfileLibrary library, string selected)
+        {
+            profileNames.BeginUpdate();
+            try {
+                profileNames.Items.Clear();
+                foreach (string name in library.Profiles.Select(p => p.Name).OrderBy(n => n, StringComparer.CurrentCultureIgnoreCase))
+                    profileNames.Items.Add(name);
+                profileNames.Text = selected;
+            } finally { profileNames.EndUpdate(); }
         }
         string Fingerprint()
         {
@@ -736,26 +772,26 @@ namespace AnthropicProxyDesktop
         {
             string name = controller.Profiles.Save(profileNames.Text, ReadSettings());
             RefreshProfiles(name); loadedFingerprint = Fingerprint();
-            feedback.Text = "Saved profile '" + name + "'. Apply it to change the running proxy.";
+            ReportSuccess("Profile saved.");
         }
         internal bool LoadProfile(bool confirm)
         {
             if (confirm && !ConfirmLoad()) return false;
             string name = profileNames.Text;
             FillSettings(controller.Profiles.Load(name)); RefreshProfiles(controller.Profiles.Read().Selected);
-            feedback.Text = "Loaded profile '" + profileNames.Text + "'. Choose Apply to use it.";
+            ReportSuccess("Profile loaded. Choose Apply to use it.");
             return true;
         }
         internal void RenameProfile(string newName)
         {
             string name = controller.Profiles.Rename(profileNames.Text, newName);
-            RefreshProfiles(name); feedback.Text = "Renamed the saved profile to '" + name + "'.";
+            RefreshProfiles(name); ReportSuccess("Profile renamed.");
         }
         internal void ImportProfile(string file)
         {
             string name = controller.Profiles.Import(file);
             FillSettings(controller.Profiles.Load(name)); RefreshProfiles(name);
-            feedback.Text = "Imported profile '" + name + "'. Review it, then choose Apply to use it.";
+            ReportSuccess("Profile imported. Review it, then choose Apply.");
         }
         internal ComboBox ProfileDropdown { get { return profileNames; } }
         string PromptProfileName(string current)
@@ -785,6 +821,7 @@ namespace AnthropicProxyDesktop
         {
             if (busy) return;
             SetBusy(true);
+            SetIndicator(indicator, "Applying settings…");
             try
             {
                 Settings settings = ReadSettings();
@@ -793,53 +830,76 @@ namespace AnthropicProxyDesktop
                 if (requestedAutostart == true && !settings.Background) throw new Exception("Autostart requires background mode. Enable Keep running after closing this window.");
                 warningMessage = "";
                 string profileName = ProfileStore.Name(profileNames.Text);
-                await Task.Run(delegate {
+                await statusRefresh;
+                var library = await Task.Run(delegate {
                     controller.Profiles.Save(profileName, settings);
                     controller.Save(settings);
                     bool running = controller.IsRunning();
                     if (running) controller.Stop();
                     if (running) controller.Start(settings);
                     if (changeAutostart) controller.SetAutostart(requestedAutostart.Value);
+                    return controller.Profiles.Read();
                 });
+                if (IsDisposed) return;
                 if (changeAutostart) appliedAutostart = requestedAutostart;
-                RefreshProfiles(controller.Profiles.Read().Selected); loadedFingerprint = Fingerprint();
-                feedback.Text = "Settings saved." + (controller.IsRunning() ? " Proxy is running." : " Choose Start when ready.") +
-                    (changeAutostart ? (requestedAutostart == true ? " Autostart is enabled for your Windows sign-in." : " Autostart is disabled.") : "");
+                DisplayProfiles(library, library.Selected); loadedFingerprint = Fingerprint();
+                ReportSuccess("Settings applied.");
             }
-            catch (Exception error) { ShowError(error); }
+            catch (Exception error) { ReportError("Could not apply settings.", error); }
             finally { SetBusy(false); }
-            await RefreshStatusAsync(); RefreshLogs();
+            await RefreshStatusAsync();
         }
-        internal async Task StartSavedAsync()
+        internal Task StartSavedAsync() { return RunProxyActionAsync(true); }
+        internal Task ToggleAsync() { return RunProxyActionAsync(!running); }
+        Task<bool> StopAsync() { return RunProxyActionAsync(false); }
+
+        async Task<bool> RunProxyActionAsync(bool start)
         {
-            if (busy) return; SetBusy(true);
+            if (busy || IsDisposed) return false;
+            SetBusy(true);
+            SetIndicator(indicator, start ? "Starting proxy…" : "Stopping proxy…");
+            bool succeeded = false;
             try {
-                if (!File.Exists(controller.SettingsPath)) throw new Exception("Choose Apply to save your settings before starting.");
-                warningMessage = "";
-                await Task.Run(delegate { controller.Start(controller.Load()); });
-                feedback.Text = "Proxy started with the last applied settings.";
+                await statusRefresh;
+                await Task.Run(delegate {
+                    if (start) {
+                        if (!File.Exists(controller.SettingsPath)) throw new InvalidOperationException("Choose Apply to save your settings before starting.");
+                        controller.Start(controller.Load());
+                    } else {
+                        controller.Stop();
+                    }
+                });
+                if (IsDisposed) return false;
+                running = start;
+                ReportSuccess("");
+                succeeded = true;
+            } catch (Exception error) {
+                ReportError(start ? "Could not start the proxy." : "Could not stop the proxy.", error);
+            } finally {
+                SetBusy(false);
             }
-            catch (Exception error) { ShowError(error); }
-            finally { SetBusy(false); }
-            await RefreshStatusAsync(); RefreshLogs();
+            await RefreshStatusAsync();
+            return succeeded;
         }
-        internal async Task ToggleAsync()
+        async Task ClearLogsAsync()
         {
-            if (busy) return;
-            try { if (controller.IsRunning()) await StopAsync(); else await StartSavedAsync(); }
-            catch (Exception error) { ShowError(error); }
-        }
-        async Task StopAsync()
-        {
-            if (busy) return; SetBusy(true);
-            try { await Task.Run(delegate { controller.Stop(); }); warningMessage = ""; feedback.Text = "Proxy stopped."; }
-            catch (Exception error) { ShowError(error); }
+            if (busy || IsDisposed) return;
+            SetBusy(true);
+            try {
+                await statusRefresh;
+                await Task.Run(() => controller.ClearLogs());
+                cachedLogPath = null;
+                diagnostics = "";
+                logError = "";
+                ReportSuccess("Logs cleared.");
+            } catch (Exception error) { ReportError("Could not clear logs.", error); }
             finally { SetBusy(false); }
             await RefreshStatusAsync();
         }
         void SetBusy(bool value)
         {
             busy = value;
+            if (IsDisposed) return;
             // The editable profile name stays available like the other form fields.
             // Disabling a WinForms autocomplete ComboBox can reset its typed text.
             foreach (Control control in new Control[] { apply, toggle, statusButton, saveProfile, loadProfile, renameProfile, importProfile, exportProfile }) control.Enabled = !value;
@@ -848,61 +908,132 @@ namespace AnthropicProxyDesktop
         {
             if (checkingStatus || busy || IsDisposed) return;
             checkingStatus = true;
-            feedback.Text = "Checking proxy status...";
+            checkNote = "Checking proxy status…";
+            RenderStatus();
             try {
+                await statusRefresh;
                 if (!appliedAutostart.HasValue) await LoadAutostartAsync();
                 await RefreshStatusAsync();
                 if (IsDisposed || busy) return;
-                feedback.Text = "Status checked at " + DateTime.Now.ToString("T") + ".";
-                RefreshLogs();
+                checkNote = "Status checked at " + DateTime.Now.ToString("T") + ".";
+                RenderStatus();
             } finally { checkingStatus = false; }
         }
         internal Task RefreshStatusAsync()
         {
             if (busy || IsDisposed) return Task.FromResult(0);
-            if (statusRefresh.IsCompleted) statusRefresh = UpdateStatusAsync();
+            if (statusRefresh.IsCompleted) statusRefresh = UpdateStatusAsync(Visible && tabs.SelectedIndex == 1);
             return statusRefresh;
         }
-        async Task UpdateStatusAsync()
+        void ReadChangedLog()
         {
-            try
-            {
+            string path = controller.LogPath;
+            var file = new FileInfo(path);
+            long length = file.Exists ? file.Length : -1;
+            DateTime written = file.LastWriteTimeUtc;
+            if (path == cachedLogPath && length == cachedLogLength && written == cachedLogWrite) return;
+            string log = Controller.ReadLog(path);
+            int session = log.LastIndexOf("Starting Anthropic Proxy", StringComparison.Ordinal);
+            cachedLogWarning = System.Text.RegularExpressions.Regex.IsMatch(session >= 0 ? log.Substring(session) : log,
+                @"(?m)^\d{4}-\d{2}-\d{2}T\S+ +(WARN|ERROR) ");
+            cachedLog = log;
+            cachedLogPath = path;
+            cachedLogLength = length;
+            cachedLogWrite = written;
+        }
+        async Task UpdateStatusAsync(bool showLogs)
+        {
+            try {
                 var state = await Task.Run(delegate {
-                    string log = controller.ReadLog(); int session = log.LastIndexOf("Starting Anthropic Proxy", StringComparison.Ordinal);
-                    if (session >= 0) log = log.Substring(session);
-                    return new { Running = controller.IsRunning(), Warning = System.Text.RegularExpressions.Regex.IsMatch(log, @"(?m)^\d{4}-\d{2}-\d{2}T\S+ +(WARN|ERROR) ") };
+                    bool active = controller.IsRunning();
+                    Exception problem = null;
+                    if (active || showLogs) {
+                        try { ReadChangedLog(); }
+                        catch (IOException error) { problem = error; }
+                        catch (UnauthorizedAccessException error) { problem = error; }
+                    }
+                    return new { Active = active, LogWarning = active && cachedLogWarning, LogError = problem, Log = cachedLog };
                 });
-                bool running = state.Running;
                 if (IsDisposed || busy) return;
-                string warningDetails = warningMessage.Length > 0 ? warningMessage : autostartWarning;
-                bool warning = warningDetails.Length > 0 || (running && state.Warning);
-                SetIndicator(warning ? State.Warning : running ? State.Running : State.Stopped,
-                    warning ? (running ? "Running with warning • " : "Stopped with warning • ") + (warningDetails.Length > 0 ? warningDetails : "Open Logs for details.") :
-                    running ? "Running • Choose Apply to use changes to this form." : "Stopped • Choose Start when ready.");
-                toggle.Text = running ? "Stop" : "Start"; trayStop.Enabled = running; trayStart.Enabled = !running;
-            }
-            catch (Exception error) { if (!IsDisposed) SetIndicator(State.Warning, "Status unavailable: " + error.Message); }
-        }
-        void TryAction(Action action) { try { action(); } catch (Exception error) { ShowError(error); } }
-        void ShowError(Exception error)
-        {
-            if (automation) throw new Exception("Native UI action failed: " + error.Message, error);
-            warningMessage = ErrorDialog.Summary(error);
-            SetIndicator(State.Warning, "Warning • " + warningMessage); feedback.Text = warningMessage;
-            using (var dialog = new ErrorDialog(error)) {
-                ApplyDialogTheme(dialog);
-                dialog.ShowDialog(this);
+                running = state.Active;
+                logWarning = state.LogWarning;
+                statusError = "";
+                string newLogError = state.LogError == null ? "" : state.LogError.Message;
+                if (newLogError != logError && state.LogError != null)
+                    RecordDiagnostic("Could not read the proxy log.", state.LogError);
+                logError = newLogError;
+                if (showLogs && tabs.SelectedIndex == 1) RenderLogs(state.Log);
+                RenderStatus();
+            } catch (Exception error) {
+                if (IsDisposed || busy) return;
+                if (statusError != error.Message) RecordDiagnostic("Could not check the proxy status.", error);
+                statusError = error.Message;
+                RenderStatus();
             }
         }
-        internal void RefreshLogs()
+        void RenderStatus()
         {
-            try
-            {
-                string text = controller.ReadLog();
-                if (text == lastLog) return;
-                lastLog = text; logs.Text = text; logs.SelectionStart = logs.TextLength; logs.ScrollToCaret();
+            string state = running ? "Running" : "Stopped";
+            string check = checkNote.Length > 0 ? " " + checkNote : "";
+            string warning = warningMessage.Length > 0 ? warningMessage : autostartWarning;
+            if (operationError.Length > 0)
+                SetIndicator(State.Error, "Error • " + state + ". " + operationError + " See Logs." + check);
+            else if (statusError.Length > 0)
+                SetIndicator(State.Error, "Error • Status unavailable. See Logs." + check);
+            else if (warning.Length > 0 || logWarning || logError.Length > 0)
+                SetIndicator(State.Warning, "Warning • " + state + ". " + (warning.Length > 0 ? warning + " " : "") + "See Logs." + check);
+            else
+                SetIndicator(running ? State.Running : State.Stopped, state + "." + (notice.Length > 0 ? " " + notice : "") + check);
+            string action = running ? "Stop" : "Start";
+            if (toggle.Text != action) toggle.Text = action;
+            if (trayStop.Enabled != running) trayStop.Enabled = running;
+            if (trayStart.Enabled == running) trayStart.Enabled = !running;
+        }
+        void ReportSuccess(string message)
+        {
+            if (IsDisposed) return;
+            operationError = ""; warningMessage = ""; checkNote = ""; notice = message;
+            RenderStatus();
+        }
+        void ReportError(string summary, Exception error)
+        {
+            if (IsDisposed) return;
+            operationError = summary; checkNote = "";
+            RecordDiagnostic(summary, error);
+            RenderStatus();
+        }
+        void TryAction(Action action)
+        {
+            try { action(); }
+            catch (Exception error) { ReportError("Could not complete the action.", error); }
+        }
+        void RecordDiagnostic(string summary, Exception error)
+        {
+            var command = error as ProxyCommandException;
+            diagnostics += DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + "  " + summary + Environment.NewLine +
+                error.Message + Environment.NewLine + (command == null ? "" : command.Details + Environment.NewLine) + Environment.NewLine;
+            const int limit = 65536;
+            if (diagnostics.Length > limit) diagnostics = diagnostics.Substring(diagnostics.Length - limit);
+        }
+        void RenderLogs(string text)
+        {
+            if (renderedLog == text && renderedDiagnostics == diagnostics) return;
+            int start = logs.SelectionStart, count = logs.SelectionLength;
+            bool following = count == 0 && start == logs.TextLength;
+            if (renderedDiagnostics == diagnostics && renderedLog != null && text.StartsWith(renderedLog, StringComparison.Ordinal)) {
+                logs.AppendText(text.Substring(renderedLog.Length));
+            } else {
+                string header = diagnostics.Length == 0 ? "" : "App diagnostics" + Environment.NewLine + diagnostics + Environment.NewLine + "Proxy activity" + Environment.NewLine;
+                logs.Text = header + text;
             }
-            catch (IOException error) { warningMessage = "Cannot read logs: " + error.Message; feedback.Text = warningMessage; }
+            renderedLog = text;
+            renderedDiagnostics = diagnostics;
+            if (following) {
+                logs.SelectionStart = logs.TextLength;
+                logs.ScrollToCaret();
+            } else {
+                logs.Select(Math.Min(start, logs.TextLength), count);
+            }
         }
         internal static bool SystemDark()
         {
@@ -956,12 +1087,16 @@ namespace AnthropicProxyDesktop
         {
             if (message.Msg == ShowMessage) { ShowSettingsWindow(); return; }
             base.WndProc(ref message);
-            if (message.Msg == 0x001A || message.Msg == 0x031A) { lastDark = null; if (IsHandleCreated) ApplyTheme(); }
+            if ((message.Msg == 0x001A || message.Msg == 0x031A || message.Msg == 0x0015) && IsHandleCreated)
+                ApplyTheme();
         }
-        internal void CapturePreview(string file, bool dark, bool logTab)
+        internal async Task CapturePreview(string file, bool dark, bool logTab)
         {
-            ThemeOverride = dark; tabs.SelectedIndex = logTab ? 1 : 0; ApplyTheme(); RefreshLogs();
-            Show(); Application.DoEvents();
+            ThemeOverride = dark; tabs.SelectedIndex = logTab ? 1 : 0; ApplyTheme();
+            Show();
+            await statusRefresh;
+            await RefreshStatusAsync();
+            Application.DoEvents();
             using (var image = new Bitmap(Width, Height)) { DrawToBitmap(image, new Rectangle(0, 0, Width, Height)); image.Save(file); }
         }
     }

@@ -146,9 +146,9 @@ namespace AnthropicProxyDesktop
                             Require(!controller.IsRunning(), "Packaged proxy did not stop");
                         }
                         window.StatusButton.PerformClick();
-                        for (int attempt = 0; attempt < 100 && !window.StatusFeedback.StartsWith("Status checked at "); attempt++)
+                        for (int attempt = 0; attempt < 100 && !window.StatusLabel.Text.Contains("Status checked at "); attempt++)
                             await Task.Delay(50);
-                        Require(window.StatusFeedback.StartsWith("Status checked at ") && window.StatusLabel.Text.StartsWith("Stopped"), "Packaged Status button did not confirm the stopped state");
+                        Require(window.StatusLabel.Text.Contains("Status checked at ") && window.StatusLabel.Text.StartsWith("Stopped"), "Packaged Status button did not confirm the stopped state");
                     } catch (Exception error) { failure = error; }
                     finally { window.Close(); }
                 };
@@ -186,17 +186,6 @@ namespace AnthropicProxyDesktop
                 } catch (ProxyCommandException error) {
                     Require(error.Details.Contains("Cannot read PID file"), "Management command stderr was lost");
                     Require(!error.Details.Contains("403 Forbidden"), "Historical request logs were used as command diagnostics");
-                }
-                var largeError = new ProxyCommandException("Could not stop the proxy (exit code 1).", String.Join("\r\n", Enumerable.Repeat("Diagnostic detail", 2000)));
-                using (var dialog = new ErrorDialog(largeError)) {
-                    dialog.Show(); Application.DoEvents();
-                    Require(dialog.Height < Screen.PrimaryScreen.WorkingArea.Height, "Error dialog exceeds the screen");
-                    Require(dialog.Details.Multiline && dialog.Details.ReadOnly && dialog.Details.ScrollBars == ScrollBars.Both, "Error details do not scroll");
-                    Require(ErrorDialog.Summary(largeError).Length <= 200, "Error summary is unbounded");
-                    using (var image = new Bitmap(dialog.Width, dialog.Height)) {
-                        dialog.DrawToBitmap(image, new Rectangle(0, 0, dialog.Width, dialog.Height)); image.Save(Path.Combine(output, "command-error.png"));
-                    }
-                    dialog.Close();
                 }
                 controller.Save(settings);
                 Require(!File.ReadAllText(controller.SettingsPath).Contains("desktop-secret-key"), "Key was saved in plaintext");
@@ -287,6 +276,20 @@ namespace AnthropicProxyDesktop
                             progress("Testing Apply while stopped");
                             controller.Stop(); await window.ApplyAsync();
                             Require(!controller.IsRunning(), "Apply unexpectedly started a stopped proxy");
+                            var unavailablePort = new TcpListener(IPAddress.Loopback, port);
+                            unavailablePort.Start();
+                            try {
+                                await window.StartSavedAsync();
+                                Require(window.StatusLabel.Text.StartsWith("Error") &&
+                                    !window.StatusLabel.Text.Contains("Could not listen on"),
+                                    "The settings page did not keep the startup error brief");
+                                Require(Application.OpenForms.Count == 1, "A startup error opened a separate window");
+                                await window.CapturePreview(Path.Combine(output, "error-logs-dark.png"), true, true);
+                                Require(window.LogText.Contains("Could not listen on"), "The Logs tab lost the startup error details");
+                                Require(!window.StatusLabel.Text.Contains("Could not listen on"), "The startup details leaked into the status line");
+                                await window.CapturePreview(Path.Combine(output, "error-settings-light.png"), false, false);
+                            } finally { unavailablePort.Stop(); }
+
                             Require(window.StartStopButton.Parent.Controls.OfType<Button>().Select(button => button.Text).SequenceEqual(new[] { "Apply", "Start", "Status" }), "Bottom action buttons do not match the requested layout");
                             Require(window.StatusLabel.PointToScreen(Point.Empty).Y >= window.StartStopButton.PointToScreen(Point.Empty).Y + window.StartStopButton.Height, "Colored status is not below the buttons");
                             string appliedSettings = File.ReadAllText(controller.SettingsPath);
@@ -317,12 +320,12 @@ namespace AnthropicProxyDesktop
                             window.ProfileDropdown.Text = "Work setup"; window.LoadProfile(false);
                             Require(window.ReadSettings().GetKey() == "desktop-secret-key", "Switching profiles lost the encrypted key");
                             await window.RefreshStatusAsync();
-                            window.CapturePreview(Path.Combine(output, "settings-light.png"), false, false);
+                            await window.CapturePreview(Path.Combine(output, "settings-light.png"), false, false);
                             Require(window.StatusColor == Color.ForestGreen, "Running state is not green in light mode");
                             Require(window.BackColor.GetBrightness() > 0.5f, "Light theme did not apply");
-                            window.CapturePreview(Path.Combine(output, "settings-dark.png"), true, false);
+                            await window.CapturePreview(Path.Combine(output, "settings-dark.png"), true, false);
                             Require(window.BackColor.GetBrightness() < 0.5f, "Dark theme did not apply");
-                            window.CapturePreview(Path.Combine(output, "logs-dark.png"), true, true);
+                            await window.CapturePreview(Path.Combine(output, "logs-dark.png"), true, true);
                             using (var options = new ExportOptions()) {
                                 window.ApplyDialogTheme(options); options.Show(window); Application.DoEvents();
                                 Require(!options.IncludeKey.Checked && !options.Warning.Visible, "Export key checkbox must default to off");
@@ -335,7 +338,7 @@ namespace AnthropicProxyDesktop
                             using (var writer = new StreamWriter(file)) writer.Write("\r\n2026-11-16T00:00:00Z  WARN anthropic_proxy: Test warning generated by desktop tests\r\n");
                             await window.RefreshStatusAsync();
                             Require(window.StatusColor == Color.Orange, "Warning state is not orange in dark mode");
-                            window.CapturePreview(Path.Combine(output, "warning-dark.png"), true, false);
+                            await window.CapturePreview(Path.Combine(output, "warning-dark.png"), true, false);
                             controller.Stop(); await window.RefreshStatusAsync();
                             Require(window.StatusColor == Color.Salmon, "Stopped state is not red in dark mode");
                             controller.Start(settings); controller.ClearLogs();
@@ -345,9 +348,9 @@ namespace AnthropicProxyDesktop
                             window.MinimumSize = new Size(1366, 768);
                             window.Size = new Size(1366, 768);
                             Require(window.Width >= 1366 && window.Height >= 768, "Store screenshots are below the required dimensions");
-                            window.CapturePreview(Path.Combine(output, "store-settings-light.png"), false, false);
-                            window.CapturePreview(Path.Combine(output, "store-settings-dark.png"), true, false);
-                            window.CapturePreview(Path.Combine(output, "store-logs-dark.png"), true, true);
+                            await window.CapturePreview(Path.Combine(output, "store-settings-light.png"), false, false);
+                            await window.CapturePreview(Path.Combine(output, "store-settings-dark.png"), true, false);
+                            await window.CapturePreview(Path.Combine(output, "store-logs-dark.png"), true, true);
                         } catch (Exception error) { windowError = error; }
                         finally { window.Close(); }
                     };
@@ -374,7 +377,7 @@ namespace AnthropicProxyDesktop
                 Require(controller.HasForeground && controller.PidPath == optionsSettings.PidFile && controller.LogPath == optionsSettings.LogFile, "Foreground/custom path controls failed");
                 Require(new WebClient().DownloadString("http://127.0.0.1:" + port + "/health") == "OK", "Foreground proxy is not serving");
                 controller.Stop(); Require(!controller.IsRunning(), "Foreground stop failed");
-                File.WriteAllText(Path.Combine(output, "desktop-test-result.txt"), "PASS: saved settings, DPAPI key encryption, input validation, autostart enable/disable, quoted paths, native window rendering, light/dark/system themes, proxy start/stop, requests/responses in logs, closing UI keeps proxy running, log clearing and capture setting persistence, profile migration/save/load/rename, dropdown selection, .env and encrypted JSON import, duplicate import names and invalid-import preservation, export without key by default and explicit-key round-trip, export warning, green/red/orange status, debug/verbose CLI flags, config file, foreground mode and custom PID/log files.\r\n");
+                File.WriteAllText(Path.Combine(output, "desktop-test-result.txt"), "PASS: saved settings, DPAPI key encryption, input validation, autostart enable/disable, quoted paths, native window rendering, light/dark/system themes, proxy start/stop, inline startup error with details in Logs, requests/responses in logs, closing UI keeps proxy running, log clearing and capture setting persistence, profile migration/save/load/rename, dropdown selection, .env and encrypted JSON import, duplicate import names and invalid-import preservation, export without key by default and explicit-key round-trip, export warning, green/red/orange status, debug/verbose CLI flags, config file, foreground mode and custom PID/log files.\r\n");
             }
             catch {
                 try { File.WriteAllText(Path.Combine(output, "failure-proxy.log"), controller.ReadLog()); } catch {}
