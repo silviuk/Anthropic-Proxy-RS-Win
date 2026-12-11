@@ -19,6 +19,12 @@ pub enum ProxyError {
     #[error("Upstream API error: {0}")]
     Upstream(String),
 
+    #[error("Upstream request timed out")]
+    UpstreamTimeout,
+
+    #[error("An upstream API key is required")]
+    Unauthorized,
+
     #[error("Serialization error: {0}")]
     Serialization(#[from] serde_json::Error),
 
@@ -31,15 +37,13 @@ pub enum ProxyError {
 
 impl IntoResponse for ProxyError {
     fn into_response(self) -> Response {
-        let (status, error_message) = match self {
-            ProxyError::Config(msg) => (StatusCode::INTERNAL_SERVER_ERROR, msg),
-            ProxyError::Transform(msg) => (StatusCode::BAD_REQUEST, msg),
-            ProxyError::Upstream(msg) => (StatusCode::BAD_GATEWAY, msg),
-            ProxyError::Serialization(err) => {
-                (StatusCode::BAD_REQUEST, format!("JSON error: {}", err))
+        let status = self.status();
+        let error_message = match self {
+            ProxyError::Config(_) | ProxyError::Internal(_) => {
+                "The proxy could not complete the request.".to_string()
             }
-            ProxyError::Http(err) => (StatusCode::BAD_GATEWAY, format!("HTTP error: {}", err)),
-            ProxyError::Internal(msg) => (StatusCode::INTERNAL_SERVER_ERROR, msg),
+            ProxyError::Http(_) => "The proxy could not complete the upstream request.".to_string(),
+            other => other.to_string(),
         };
 
         let body = Json(json!({
@@ -50,6 +54,18 @@ impl IntoResponse for ProxyError {
         }));
 
         (status, body).into_response()
+    }
+}
+
+impl ProxyError {
+    pub fn status(&self) -> StatusCode {
+        match self {
+            Self::Config(_) | Self::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
+            Self::Transform(_) | Self::Serialization(_) => StatusCode::BAD_REQUEST,
+            Self::Upstream(_) | Self::Http(_) => StatusCode::BAD_GATEWAY,
+            Self::UpstreamTimeout => StatusCode::GATEWAY_TIMEOUT,
+            Self::Unauthorized => StatusCode::UNAUTHORIZED,
+        }
     }
 }
 

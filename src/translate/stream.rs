@@ -5,23 +5,20 @@ use crate::models::anthropic::{
 use crate::models::openai;
 use crate::translate::core;
 
+const MAX_BUFFERED_CONTENT: usize = 1024 * 1024;
+const MAX_TOOL_CALLS: usize = 128;
+
 #[derive(Debug)]
-enum BlockState {
-    Idle,
-    Thinking { index: usize },
-    Text { index: usize },
-    ToolUse { index: usize },
+enum Block {
+    Thinking(usize),
+    Text(usize),
 }
 
-impl BlockState {
-    fn current_index(&self) -> Option<usize> {
-        match self {
-            Self::Idle => None,
-            Self::Thinking { index } | Self::Text { index } | Self::ToolUse { index } => {
-                Some(*index)
-            }
-        }
-    }
+#[derive(Default, Debug)]
+struct ToolCall {
+    id: Option<String>,
+    name: Option<String>,
+    arguments: String,
 }
 
 #[derive(Debug)]
@@ -29,9 +26,16 @@ pub struct StreamState {
     message_id: Option<String>,
     model: Option<String>,
     fallback_model: String,
-    block: BlockState,
+    block: Option<Block>,
     next_index: usize,
     message_started: bool,
+    text_started: bool,
+    buffered_bytes: usize,
+    reasoning: String,
+    tools: std::collections::BTreeMap<usize, ToolCall>,
+    finish_reason: Option<String>,
+    usage: Option<openai::Usage>,
+    finished: bool,
 }
 
 pub fn initial_state(fallback_model: String) -> StreamState {
@@ -39,45 +43,60 @@ pub fn initial_state(fallback_model: String) -> StreamState {
         message_id: None,
         model: None,
         fallback_model,
-        block: BlockState::Idle,
+        block: None,
         next_index: 0,
         message_started: false,
+        text_started: false,
+        buffered_bytes: 0,
+        reasoning: String::new(),
+        tools: Default::default(),
+        finish_reason: None,
+        usage: None,
+        finished: false,
     }
+}
+
+pub fn has_finish(state: &StreamState) -> bool {
+    state.finish_reason.is_some()
+}
+
+pub fn has_ended(state: &StreamState) -> bool {
+    state.finished
 }
 
 pub fn translate_chunk(state: &mut StreamState, chunk: &openai::StreamChunk) -> Vec<StreamEvent> {
     let mut events = Vec::new();
-
-    if let Some(id) = &chunk.id {
-        if state.message_id.is_none() {
-            state.message_id = Some(id.clone());
-        }
+    if state.finished {
+        return events;
     }
-    if let Some(model) = &chunk.model {
-        if state.model.is_none() {
-            state.model = Some(model.clone());
-        }
+    if let Some(usage) = &chunk.usage {
+        state.usage = Some(usage.clone());
     }
-
     let Some(choice) = chunk.choices.first() else {
         return events;
     };
-
+    if state.message_id.is_none() {
+        state.message_id = chunk.id.clone();
+    }
+    if state.model.is_none() {
+        state.model = chunk.model.clone();
+    }
     if !state.message_started {
+        let input_tokens = state.usage.as_ref().map_or(0, |usage| usage.prompt_tokens);
         events.push(StreamEvent::MessageStart {
             message: MessageStartData {
                 id: state
                     .message_id
                     .clone()
-                    .unwrap_or_else(|| "msg_proxy".to_string()),
-                message_type: "message".to_string(),
-                role: "assistant".to_string(),
+                    .unwrap_or_else(|| "msg_proxy".into()),
+                message_type: "message".into(),
+                role: "assistant".into(),
                 model: state
                     .model
                     .clone()
                     .unwrap_or_else(|| state.fallback_model.clone()),
                 usage: Usage {
-                    input_tokens: 0,
+                    input_tokens,
                     output_tokens: 0,
                 },
             },
@@ -85,155 +104,227 @@ pub fn translate_chunk(state: &mut StreamState, chunk: &openai::StreamChunk) -> 
         state.message_started = true;
     }
 
-    for reasoning in [&choice.delta.reasoning, &choice.delta.reasoning_content]
-        .into_iter()
-        .flatten()
+    // Some upstreams populate both aliases in the same delta.
+    if let Some(reasoning) = choice
+        .delta
+        .reasoning_content
+        .as_deref()
+        .or(choice.delta.reasoning.as_deref())
+        .filter(|value| !value.is_empty())
     {
-        emit_reasoning(&mut events, state, reasoning);
-    }
-
-    if let Some(content) = &choice.delta.content {
-        if !content.is_empty() {
-            emit_text(&mut events, state, content);
+        if state.text_started {
+            if !reserve_buffer(state, reasoning.len()) {
+                return fail(
+                    state,
+                    "Buffered upstream reasoning exceeded the size limit.",
+                );
+            }
+            state.reasoning.push_str(reasoning);
+        } else {
+            emit_reasoning(&mut events, state, reasoning);
         }
     }
-
-    if let Some(tool_calls) = &choice.delta.tool_calls {
-        emit_tool_calls(&mut events, state, tool_calls);
+    if let Some(content) = choice
+        .delta
+        .content
+        .as_deref()
+        .filter(|value| !value.is_empty())
+    {
+        state.text_started = true;
+        emit_text(&mut events, state, content);
     }
-
-    if let Some(finish_reason) = &choice.finish_reason {
-        emit_finish(&mut events, state, finish_reason, chunk.usage.as_ref());
+    if let Some(tools) = &choice.delta.tool_calls {
+        for delta in tools {
+            if !buffer_tool(state, delta) {
+                return fail(state, "Upstream tool-call data exceeded the size limit.");
+            }
+        }
     }
-
+    if let Some(reason) = &choice.finish_reason {
+        state.finish_reason = Some(reason.clone());
+    }
     events
 }
 
-pub fn translate_done(_state: &mut StreamState) -> Vec<StreamEvent> {
-    vec![StreamEvent::MessageStop]
+fn fail(state: &mut StreamState, message: &str) -> Vec<StreamEvent> {
+    state.finished = true;
+    translate_error(message.into())
+}
+
+pub fn translate_done(state: &mut StreamState) -> Vec<StreamEvent> {
+    if state.finished {
+        return Vec::new();
+    }
+    if !state.message_started {
+        return fail(state, "The upstream stream contained no message.");
+    }
+    if state.tools.values().any(|tool| {
+        tool.id.is_none()
+            || tool.name.is_none()
+            || serde_json::from_str::<serde_json::Value>(&tool.arguments)
+                .map_or(true, |args| !args.is_object())
+    }) {
+        return fail(state, "Upstream returned incomplete tool-call data.");
+    }
+
+    let mut events = Vec::new();
+    close_current_block(&mut events, state);
+    let reasoning = std::mem::take(&mut state.reasoning);
+    if !reasoning.is_empty() {
+        emit_reasoning(&mut events, state, &reasoning);
+        close_current_block(&mut events, state);
+    }
+    for (_, tool) in std::mem::take(&mut state.tools) {
+        let index = next_index(state);
+        events.push(StreamEvent::ContentBlockStart {
+            index,
+            content_block: ContentBlockStart::ToolUse {
+                id: tool.id.unwrap_or_default(),
+                name: tool.name.unwrap_or_default(),
+            },
+        });
+        events.push(StreamEvent::ContentBlockDelta {
+            index,
+            delta: Delta::InputJsonDelta {
+                partial_json: tool.arguments,
+            },
+        });
+        events.push(StreamEvent::ContentBlockStop { index });
+    }
+    let input_tokens = state.usage.as_ref().map(|usage| usage.prompt_tokens);
+    let output_tokens = state
+        .usage
+        .as_ref()
+        .map_or(0, |usage| usage.completion_tokens);
+    if let Some(input) = input_tokens {
+        crate::metrics::tokens(input, output_tokens);
+    }
+    events.push(StreamEvent::MessageDelta {
+        delta: MessageDeltaData {
+            stop_reason: core::map_stop_reason(Some(
+                state.finish_reason.as_deref().unwrap_or("stop"),
+            )),
+            stop_sequence: None,
+        },
+        usage: DeltaUsage {
+            input_tokens,
+            output_tokens,
+        },
+    });
+    events.push(StreamEvent::MessageStop);
+    state.finished = true;
+    events
 }
 
 pub fn translate_error(message: String) -> Vec<StreamEvent> {
     vec![StreamEvent::Error {
         error: ErrorData {
-            error_type: "stream_error".to_string(),
+            error_type: "stream_error".into(),
             message,
         },
     }]
 }
 
+fn next_index(state: &mut StreamState) -> usize {
+    let index = state.next_index;
+    state.next_index += 1;
+    index
+}
+
 fn close_current_block(events: &mut Vec<StreamEvent>, state: &mut StreamState) {
-    if let Some(index) = state.block.current_index() {
+    if let Some(Block::Thinking(index) | Block::Text(index)) = state.block.take() {
         events.push(StreamEvent::ContentBlockStop { index });
-        state.next_index = index + 1;
     }
 }
 
 fn emit_reasoning(events: &mut Vec<StreamEvent>, state: &mut StreamState, reasoning: &str) {
-    if !matches!(state.block, BlockState::Thinking { .. }) {
+    let index = if let Some(Block::Thinking(index)) = state.block {
+        index
+    } else {
         close_current_block(events, state);
-        let index = state.next_index;
+        let index = next_index(state);
         events.push(StreamEvent::ContentBlockStart {
             index,
             content_block: ContentBlockStart::Thinking {
                 thinking: String::new(),
             },
         });
-        state.block = BlockState::Thinking { index };
-    }
-
-    if let BlockState::Thinking { index } = state.block {
-        events.push(StreamEvent::ContentBlockDelta {
-            index,
-            delta: Delta::ThinkingDelta {
-                thinking: reasoning.to_string(),
-            },
-        });
-    }
+        state.block = Some(Block::Thinking(index));
+        index
+    };
+    events.push(StreamEvent::ContentBlockDelta {
+        index,
+        delta: Delta::ThinkingDelta {
+            thinking: reasoning.to_string(),
+        },
+    });
 }
 
 fn emit_text(events: &mut Vec<StreamEvent>, state: &mut StreamState, content: &str) {
-    if !matches!(state.block, BlockState::Text { .. }) {
+    let index = if let Some(Block::Text(index)) = state.block {
+        index
+    } else {
         close_current_block(events, state);
-        let index = state.next_index;
+        let index = next_index(state);
         events.push(StreamEvent::ContentBlockStart {
             index,
             content_block: ContentBlockStart::Text {
                 text: String::new(),
             },
         });
-        state.block = BlockState::Text { index };
-    }
-
-    if let BlockState::Text { index } = state.block {
-        events.push(StreamEvent::ContentBlockDelta {
-            index,
-            delta: Delta::TextDelta {
-                text: content.to_string(),
-            },
-        });
-    }
-}
-
-fn emit_tool_calls(
-    events: &mut Vec<StreamEvent>,
-    state: &mut StreamState,
-    tool_calls: &[openai::DeltaToolCall],
-) {
-    for tool_call in tool_calls {
-        if let Some(id) = &tool_call.id {
-            close_current_block(events, state);
-            let index = state.next_index;
-
-            if let Some(function) = &tool_call.function {
-                if let Some(name) = &function.name {
-                    events.push(StreamEvent::ContentBlockStart {
-                        index,
-                        content_block: ContentBlockStart::ToolUse {
-                            id: id.clone(),
-                            name: name.clone(),
-                        },
-                    });
-                    state.block = BlockState::ToolUse { index };
-                }
-            }
-        }
-
-        if let Some(function) = &tool_call.function {
-            if let Some(args) = &function.arguments {
-                if let BlockState::ToolUse { index } = state.block {
-                    events.push(StreamEvent::ContentBlockDelta {
-                        index,
-                        delta: Delta::InputJsonDelta {
-                            partial_json: args.clone(),
-                        },
-                    });
-                }
-            }
-        }
-    }
-}
-
-fn emit_finish(
-    events: &mut Vec<StreamEvent>,
-    state: &mut StreamState,
-    finish_reason: &str,
-    usage: Option<&openai::Usage>,
-) {
-    close_current_block(events, state);
-
-    let stop_reason = core::map_stop_reason(Some(finish_reason));
-
-    events.push(StreamEvent::MessageDelta {
-        delta: MessageDeltaData {
-            stop_reason,
-            stop_sequence: None,
-        },
-        usage: DeltaUsage {
-            input_tokens: usage.map(|u| u.prompt_tokens),
-            output_tokens: usage.map(|u| u.completion_tokens).unwrap_or(0),
+        state.block = Some(Block::Text(index));
+        index
+    };
+    events.push(StreamEvent::ContentBlockDelta {
+        index,
+        delta: Delta::TextDelta {
+            text: content.to_string(),
         },
     });
+}
+
+fn reserve_buffer(state: &mut StreamState, extra: usize) -> bool {
+    if extra > MAX_BUFFERED_CONTENT - state.buffered_bytes {
+        return false;
+    }
+    state.buffered_bytes += extra;
+    true
+}
+
+fn buffer_tool(state: &mut StreamState, delta: &openai::DeltaToolCall) -> bool {
+    if state.tools.len() >= MAX_TOOL_CALLS && !state.tools.contains_key(&delta.index) {
+        return false;
+    }
+    let old = state.tools.get(&delta.index);
+    let id = delta
+        .id
+        .as_ref()
+        .filter(|_| old.is_none_or(|tool| tool.id.is_none()));
+    let name = delta
+        .function
+        .as_ref()
+        .and_then(|f| f.name.as_ref())
+        .filter(|_| old.is_none_or(|tool| tool.name.is_none()));
+    let arguments = delta
+        .function
+        .as_ref()
+        .and_then(|f| f.arguments.as_deref())
+        .unwrap_or_default();
+    if !reserve_buffer(
+        state,
+        id.map_or(0, String::len) + name.map_or(0, String::len) + arguments.len(),
+    ) {
+        return false;
+    }
+    let tool = state.tools.entry(delta.index).or_default();
+    if let Some(id) = id {
+        tool.id = Some(id.clone());
+    }
+    if let Some(name) = name {
+        tool.name = Some(name.clone());
+    }
+    tool.arguments.push_str(arguments);
+    true
 }
 
 #[cfg(test)]
@@ -336,10 +427,13 @@ mod tests {
         assert_eq!(event_types(&e2), ["content_block_delta"]);
 
         let e3 = translate_chunk(&mut state, &finish_chunk("1", "gpt-4o", "stop"));
-        assert_eq!(event_types(&e3), ["content_block_stop", "message_delta"]);
+        assert!(e3.is_empty());
 
         let e4 = translate_done(&mut state);
-        assert_eq!(event_types(&e4), ["message_stop"]);
+        assert_eq!(
+            event_types(&e4),
+            ["content_block_stop", "message_delta", "message_stop"]
+        );
     }
 
     #[test]
@@ -398,30 +492,32 @@ mod tests {
             &mut state,
             &tool_start_chunk("1", "gpt-4o", "call_abc", "read_file"),
         );
-        assert_eq!(event_types(&e1), ["message_start", "content_block_start"]);
-
-        if let StreamEvent::ContentBlockStart { content_block, .. } = &e1[1] {
-            match content_block {
-                ContentBlockStart::ToolUse { id, name } => {
-                    assert_eq!(id, "call_abc");
-                    assert_eq!(name, "read_file");
-                }
-                _ => panic!("expected tool_use block"),
-            }
-        }
+        assert_eq!(event_types(&e1), ["message_start"]);
 
         let e2 = translate_chunk(
             &mut state,
-            &tool_args_chunk("1", "gpt-4o", "{\"path\":\"/tmp\"}"),
+            &tool_args_chunk("1", "gpt-4o", r#"{"path":"/tmp"}"#),
         );
-        assert_eq!(event_types(&e2), ["content_block_delta"]);
+        assert!(e2.is_empty());
+        translate_chunk(&mut state, &finish_chunk("1", "gpt-4o", "tool_calls"));
 
-        let e3 = translate_chunk(&mut state, &finish_chunk("1", "gpt-4o", "tool_calls"));
-        assert_eq!(event_types(&e3), ["content_block_stop", "message_delta"]);
-
-        if let StreamEvent::MessageDelta { delta, .. } = &e3[1] {
-            assert_eq!(delta.stop_reason.as_deref(), Some("tool_use"));
-        }
+        let events = translate_done(&mut state);
+        assert_eq!(
+            event_types(&events),
+            [
+                "content_block_start",
+                "content_block_delta",
+                "content_block_stop",
+                "message_delta",
+                "message_stop"
+            ]
+        );
+        assert!(matches!(&events[0], StreamEvent::ContentBlockStart {
+            content_block: ContentBlockStart::ToolUse { id, name }, ..
+        } if id == "call_abc" && name == "read_file"));
+        assert!(matches!(&events[3], StreamEvent::MessageDelta { delta, .. }
+            if delta.stop_reason.as_deref() == Some("tool_use")));
+        assert!(translate_done(&mut state).is_empty());
     }
 
     #[test]
@@ -429,10 +525,11 @@ mod tests {
         let mut state = initial_state("fallback".into());
 
         translate_chunk(&mut state, &text_chunk("1", "gpt-4o", "Hello"));
-        let events = translate_chunk(
-            &mut state,
-            &finish_chunk_with_usage("1", "gpt-4o", "stop", 7, 3),
-        );
+        translate_chunk(&mut state, &finish_chunk("1", "gpt-4o", "stop"));
+        let mut usage_chunk = finish_chunk_with_usage("1", "gpt-4o", "stop", 7, 3);
+        usage_chunk.choices.clear();
+        assert!(translate_chunk(&mut state, &usage_chunk).is_empty());
+        let events = translate_done(&mut state);
 
         if let StreamEvent::MessageDelta { usage, .. } = &events[1] {
             assert_eq!(usage.input_tokens, Some(7));
@@ -453,8 +550,13 @@ mod tests {
             &tool_start_chunk("1", "gpt-4o", "call_xyz", "read_file"),
         );
 
-        assert!(event_types(&e2).contains(&"content_block_stop"));
-        assert!(event_types(&e2).contains(&"content_block_start"));
+        assert!(e2.is_empty());
+        translate_chunk(&mut state, &tool_args_chunk("1", "gpt-4o", "{}"));
+        let events = translate_done(&mut state);
+        assert_eq!(
+            &event_types(&events)[..2],
+            ["content_block_stop", "content_block_start"]
+        );
     }
 
     #[test]

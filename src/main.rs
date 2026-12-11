@@ -8,20 +8,25 @@ mod models;
 mod proxy;
 mod translate;
 
-use anyhow::Context;
+use anyhow::{ensure, Context};
 use axum::{
+    body::Body,
+    extract::{Request, State},
+    http::{HeaderValue, StatusCode},
+    middleware::{self, Next},
+    response::{IntoResponse, Response},
     routing::{get, post},
     Extension, Router,
 };
 use clap::Parser;
 use cli::{Cli, Command};
 use config::Config;
+use futures::StreamExt;
 use reqwest::Client;
 use std::sync::Arc;
-use tower_http::{
-    cors::{Any, CorsLayer},
-    trace::TraceLayer,
-};
+use subtle::ConstantTimeEq;
+use tokio::sync::Semaphore;
+use tower_http::trace::TraceLayer;
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
 fn main() -> anyhow::Result<()> {
@@ -61,6 +66,7 @@ fn main() -> anyhow::Result<()> {
 
 async fn async_main(cli: Cli) -> anyhow::Result<()> {
     let mut config = Config::from_environment(cli.config, !cli.no_env_file)?;
+    config.allow_lan |= cli.allow_lan;
 
     if cli.debug {
         config.debug = true;
@@ -115,11 +121,26 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
     tracing::info!("Starting Anthropic Proxy v{}", env!("CARGO_PKG_VERSION"));
     tracing::info!("Bind: {}", config.bind);
     tracing::info!("Port: {}", config.port);
-    tracing::info!("Upstream URLs: {}", config.upstream_urls.join("; "));
     tracing::info!(
-        "Resolved chat completions URLs: {}",
-        config.chat_completions_urls().join("; ")
+        count = config.upstream_urls.len(),
+        "Configured upstream endpoints"
     );
+    if !config.acknowledge_http
+        && config.upstream_urls.iter().any(|url| {
+            reqwest::Url::parse(url).is_ok_and(|url| {
+                url.scheme() == "http"
+                    && url.host_str().is_some_and(|host| {
+                        !host.eq_ignore_ascii_case("localhost")
+                            && !host
+                                .trim_matches(['[', ']'])
+                                .parse::<std::net::IpAddr>()
+                                .is_ok_and(|ip| ip.is_loopback())
+                    })
+            })
+        })
+    {
+        tracing::warn!("HTTP upstreams send requests and credentials without encryption.");
+    }
     if let Some(ref model) = config.reasoning_model {
         tracing::info!("Reasoning Model Override: {}", model);
     }
@@ -133,43 +154,37 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
     } else {
         tracing::info!("API Key: not set (using unauthenticated endpoint)");
     }
-    if !config.system_prompt_ignore_terms.is_empty() {
-        tracing::info!(
-            "System prompt ignore terms: {}",
-            config.system_prompt_ignore_terms.join("; ")
-        );
-    }
-    if !config.model_map.is_empty() {
-        let entries = config
-            .model_map
-            .iter()
-            .map(|(source, target)| format!("{source} -> {target}"))
-            .collect::<Vec<_>>()
-            .join("; ");
-        tracing::info!("Model map: {}", entries);
-    }
+    tracing::debug!(
+        ignore_terms = config.system_prompt_ignore_terms.len(),
+        model_mappings = config.model_map.len(),
+        "Configured translation options"
+    );
 
     tracing::info!("Initializing proxy metrics");
     let metrics_handle = metrics::install();
     tracing::info!("Initializing upstream HTTP client");
     let client = Client::builder()
-        .timeout(std::time::Duration::from_secs(300))
         .connect_timeout(std::time::Duration::from_secs(10))
+        .read_timeout(std::time::Duration::from_secs(90))
+        .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never())
         .pool_max_idle_per_host(10)
         .build()
         .context("Could not initialize the upstream HTTP client")?;
 
     let config = Arc::new(config);
 
-    let cors = CorsLayer::new()
-        .allow_origin(Any)
-        .allow_methods(Any)
-        .allow_headers(Any);
-
+    let access = Access {
+        token: config
+            .client_token
+            .as_deref()
+            .map(HeaderValue::from_str)
+            .transpose()?,
+        requests: Arc::new(Semaphore::new(32)),
+    };
     let app = Router::new()
         .route("/v1/messages", post(proxy::proxy_handler))
         .route("/v1/models", get(proxy::list_models_handler))
-        .route("/health", axum::routing::get(health_handler))
         .route(
             "/metrics",
             get(move || {
@@ -177,35 +192,86 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
                 async move { handle.render() }
             }),
         )
+        .route_layer(middleware::from_fn_with_state(access, check_access))
+        .route("/health", get(health_handler))
         .layer(Extension(config.clone()))
         .layer(Extension(client))
-        .layer(TraceLayer::new_for_http())
-        .layer(cors);
+        .layer(TraceLayer::new_for_http());
 
     let addr = format!("{}:{}", config.bind, config.port);
-    let listener = tokio::net::TcpListener::bind(&addr)
+    let addresses: Vec<_> = tokio::net::lookup_host(&addr)
+        .await
+        .with_context(|| format!("Could not resolve listen address {addr}"))?
+        .collect();
+    ensure!(
+        addresses.iter().all(|address| address.ip().is_loopback())
+            || (config.allow_lan && config.client_token.is_some()),
+        "Non-loopback listeners require --allow-lan (or ANTHROPIC_PROXY_ALLOW_LAN=true) and ANTHROPIC_PROXY_CLIENT_TOKEN"
+    );
+    let listener = tokio::net::TcpListener::bind(addresses.as_slice())
         .await
         .with_context(|| format!("Could not listen on {addr}"))?;
 
-    if config.bind == "0.0.0.0" {
-        tracing::warn!(
-            "Binding to 0.0.0.0 exposes the proxy on every network interface. \
-             The proxy may hold an Anthropic API key, which makes this risky on shared networks. \
-             Set --bind 127.0.0.1 (or ANTHROPIC_PROXY_BIND=127.0.0.1) to restrict to localhost."
-        );
+    if !listener.local_addr()?.ip().is_loopback() {
+        tracing::warn!("LAN clients must send X-Proxy-Token. Use a trusted network or a TLS reverse proxy for encrypted inbound traffic.");
     }
 
     #[cfg(windows)]
-    if cli.daemon_child {
-        std::fs::write(&cli.pid_file, std::process::id().to_string())?;
-    }
+    let shutdown_event = cli
+        .daemon_child
+        .then(|| daemon::register_worker(&cli.pid_file))
+        .transpose()?;
 
     tracing::info!("Listening on {}", addr);
     tracing::info!("Proxy ready to accept requests");
 
-    axum::serve(listener, app).await?;
+    axum::serve(listener, app)
+        .with_graceful_shutdown(async move {
+            #[cfg(windows)]
+            if let Some(event) = shutdown_event {
+                event.wait().await;
+                return;
+            }
+            let _ = tokio::signal::ctrl_c().await;
+        })
+        .await?;
 
     Ok(())
+}
+
+#[derive(Clone)]
+struct Access {
+    token: Option<HeaderValue>,
+    requests: Arc<Semaphore>,
+}
+
+async fn check_access(State(access): State<Access>, request: Request, next: Next) -> Response {
+    if let Some(expected) = &access.token {
+        let valid = request
+            .headers()
+            .get("x-proxy-token")
+            .is_some_and(|presented| bool::from(expected.as_bytes().ct_eq(presented.as_bytes())));
+        if !valid {
+            return (
+                StatusCode::UNAUTHORIZED,
+                "A valid X-Proxy-Token is required.",
+            )
+                .into_response();
+        }
+    }
+    let Ok(permit) = access.requests.try_acquire_owned() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "The proxy is busy. Try again shortly.",
+        )
+            .into_response();
+    };
+    let (parts, body) = next.run(request).await.into_parts();
+    // Streaming responses keep their slot until the body finishes or is dropped.
+    let body = body.into_data_stream().inspect(move |_| {
+        let _ = &permit;
+    });
+    Response::from_parts(parts, Body::from_stream(body))
 }
 
 async fn health_handler() -> &'static str {

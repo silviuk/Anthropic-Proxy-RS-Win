@@ -12,7 +12,9 @@ Background mode leaves the proxy running when the window closes. With background
 
 Command failures show a short summary and scrollable diagnostic details. Startup failures use new output from that attempt, and management commands show their own error output. Earlier upstream HTTP errors remain in Logs. For an upstream 401 or 403, check the provider's required HTTPS endpoint, API key and model access; such a response does not by itself explain a local startup failure.
 
-The listen address defaults to `127.0.0.1` for local access. Use `0.0.0.0` only when you intend to accept connections from other machines. The proxy does not add client authorization checks.
+The listen address defaults to `127.0.0.1`. To accept connections from another machine, enable LAN access, choose a non-loopback address and enter a random client token of at least 24 characters. Clients send the token as `X-Proxy-Token` with messages, models and metrics requests. This token is separate from the upstream API key. Use a trusted private network or terminate TLS before traffic reaches the proxy.
+
+HTTP upstreams remain available. The settings page shows an inline warning that the connection sends requests and credentials without encryption. Check **Don't warn again for these HTTP URLs** and apply or save the profile to remember the choice. An HTTP endpoint change asks for a fresh acknowledgment. Upstream redirects are disabled. Using the same API key at a different fallback origin requires selecting that option. Retry after an uncertain POST failure is also opt-in.
 
 Settings are saved under `%LOCALAPPDATA%\AnthropicProxy`. The API key is encrypted with Windows DPAPI for the current Windows account; it is decrypted only when needed and passed to the child proxy through its environment, never a command-line argument. The desktop uses its own settings rather than discovering `.env` files. The advanced fields accept model mappings as `source=target;other=target` and ignored prompt terms separated by semicolons.
 
@@ -33,7 +35,7 @@ Environment imports accept `NAME=value`, optional `export`, comments, single-quo
 
 ### Export
 
-Choose **Export...** to save the current form as JSON. **Include API key** is unchecked each time the dialog opens. The default export omits both the readable key and its encrypted stored representation. Selecting the checkbox displays **don't share with others**. That explicit export includes a readable API key; protect the exported file as a secret. Exports can be imported as named profiles.
+Choose **Export...** to save the current form as JSON. **Include API key** is unchecked each time the dialog opens. The default export omits both the readable key and its encrypted stored representation. Exports also omit the client token and remembered network approvals. Selecting the checkbox displays **don't share with others**. That explicit export includes a readable API key; protect the exported file as a secret. Exports can be imported as named profiles.
 
 ### Proxy options
 
@@ -45,6 +47,7 @@ All current upstream public command-line options are available through the Windo
 | `--debug`, `-d`, `DEBUG` | Debug checkbox. Diagnostic messages; it does not enable request/response bodies. |
 | `--verbose`, `-v`, `VERBOSE` | Verbose checkbox. Full request/response bodies, including streaming, at trace level. Verbose takes precedence when both boxes are checked. |
 | `--port`, `-p`, `PORT` | Port field. |
+| `--allow-lan`, client token | LAN access checkbox and client token field. |
 | `--bind`, `ANTHROPIC_PROXY_BIND` | Listen address, including IP addresses, bracketed IPv6 and hostnames. The Windows UI defaults to local access. |
 | `--system-prompt-ignore`, ignore terms variable | Ignore prompt terms with an Entries editor. |
 | `--daemon` | Keep running after closing the window. Disabling it starts a proxy controlled by this window's lifetime. |
@@ -60,7 +63,7 @@ All current upstream public command-line options are available through the Windo
 
 The UI passes `--debug` and `--verbose` to the same proxy implementation used by the CLI. Explicit form values take precedence over dotenv values. **Load file...** first imports a dotenv file into the form and records its path; clearing **Skip .env discovery** allows the proxy's normal file discovery or explicit `--config` file. A blank optional model field may be filled by that file. Saved API keys continue to use the visible form value.
 
-Running is green, stopped is red, and warnings are orange. The indicator also names the state so it does not depend only on color. Upstream warnings and app errors point to Logs for details. The bottom-right About area shows the version, Windows author, project GitHub link and original fork link.
+Running is green, stopped is red, and warnings are orange. The indicator also names the state so it does not depend only on color. Upstream warnings and app errors point to Logs for details. If Apply fails while the proxy is running, the app attempts to restart the last applied settings and reports any recovery error in Logs. The bottom-right About area shows the version, Windows author, project GitHub link and original fork link.
 
 ### Installation
 
@@ -71,6 +74,8 @@ Uninstall stops the managed proxy and disables its autostart entry. It preserves
 ### Autostart
 
 Check **Start proxy when I sign in to Windows**, then **Apply**. Uncheck and save to disable it. This controls the current user's `AnthropicProxy` entry in the Windows `Run` registry key; administrator rights are not required. It starts the proxy quietly after sign-in, without opening the settings window. It does not run before sign-in as a Windows service. Windows may delay startup, and Windows Startup settings can separately disable an entry.
+
+Before upgrading a portable build, stop any proxy started by an older version using that version. This lets the new version record and verify the identity of its own worker.
 
 Keep the extracted folder in place while autostart is enabled. After moving the app, open it at the new location and save with autostart enabled to update the registered path. Disable autostart before deleting the package.
 

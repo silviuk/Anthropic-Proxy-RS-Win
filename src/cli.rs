@@ -38,9 +38,13 @@ pub struct Cli {
     #[arg(short, long, value_name = "PORT")]
     pub port: Option<u16>,
 
-    /// Address to bind the listener to (overrides ANTHROPIC_PROXY_BIND env var, default 0.0.0.0)
+    /// Address to bind the listener to (default 127.0.0.1)
     #[arg(long, value_name = "ADDR")]
     pub bind: Option<String>,
+
+    /// Allow a non-loopback listener. Requires ANTHROPIC_PROXY_CLIENT_TOKEN.
+    #[arg(long)]
+    pub allow_lan: bool,
 
     /// System prompt terms to remove before forwarding upstream (semicolon-separated or repeated)
     #[arg(long, value_name = "TEXT", value_delimiter = ';')]

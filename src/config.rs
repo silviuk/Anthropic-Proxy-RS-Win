@@ -2,6 +2,10 @@ use anyhow::{bail, Result};
 use reqwest::Url;
 use std::{collections::BTreeMap, env, path::PathBuf};
 
+fn setting_enabled(name: &str) -> bool {
+    env::var(name).is_ok_and(|value| value == "1" || value.eq_ignore_ascii_case("true"))
+}
+
 fn home_directory() -> Option<std::ffi::OsString> {
     #[cfg(windows)]
     {
@@ -13,13 +17,18 @@ fn home_directory() -> Option<std::ffi::OsString> {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Config {
     pub port: u16,
     pub bind: String,
     pub upstream_urls: Vec<String>,
     pub api_key: Option<String>,
     pub passthrough_api_key: bool,
+    pub allow_lan: bool,
+    pub client_token: Option<String>,
+    pub share_upstream_key: bool,
+    pub retry_posts: bool,
+    pub acknowledge_http: bool,
     pub model_map: BTreeMap<String, String>,
     pub system_prompt_ignore_terms: Vec<String>,
     pub reasoning_model: Option<String>,
@@ -32,10 +41,15 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             port: 3000,
-            bind: "0.0.0.0".to_string(),
+            bind: "127.0.0.1".to_string(),
             upstream_urls: vec!["http://localhost:11434".to_string()],
             api_key: None,
             passthrough_api_key: false,
+            allow_lan: false,
+            client_token: None,
+            share_upstream_key: false,
+            retry_posts: false,
+            acknowledge_http: false,
             model_map: BTreeMap::new(),
             system_prompt_ignore_terms: Vec::new(),
             reasoning_model: None,
@@ -110,7 +124,7 @@ impl Config {
             .ok()
             .map(|v| v.trim().to_string())
             .filter(|v| !v.is_empty())
-            .unwrap_or_else(|| "0.0.0.0".to_string());
+            .unwrap_or_else(|| "127.0.0.1".to_string());
 
         let raw_urls = env::var("UPSTREAM_BASE_URL")
             .or_else(|_| env::var("ANTHROPIC_PROXY_BASE_URL"))
@@ -159,6 +173,17 @@ impl Config {
             .map(|v| v == "1" || v.to_lowercase() == "true")
             .unwrap_or(false);
 
+        let client_token = env::var("ANTHROPIC_PROXY_CLIENT_TOKEN")
+            .ok()
+            .filter(|value| !value.is_empty());
+        if client_token.as_ref().is_some_and(|value| {
+            value.len() < 24
+                || value.len() > 256
+                || !value.bytes().all(|byte| byte.is_ascii_graphic())
+        }) {
+            bail!("The proxy client token must contain 24 to 256 visible ASCII characters");
+        }
+
         // Validate: UPSTREAM_API_KEY_PASSTHROUGH requires UPSTREAM_API_KEY to be unset
         if passthrough_api_key && api_key.is_some() {
             bail!(
@@ -174,6 +199,11 @@ impl Config {
             upstream_urls,
             api_key,
             passthrough_api_key,
+            allow_lan: setting_enabled("ANTHROPIC_PROXY_ALLOW_LAN"),
+            client_token,
+            share_upstream_key: setting_enabled("UPSTREAM_SHARE_KEY_WITH_FALLBACKS"),
+            retry_posts: setting_enabled("UPSTREAM_RETRY_POSTS"),
+            acknowledge_http: setting_enabled("UPSTREAM_HTTP_WARNING_ACKNOWLEDGED"),
             model_map,
             system_prompt_ignore_terms,
             reasoning_model,
@@ -280,6 +310,9 @@ impl Config {
 
         if !matches!(parsed.scheme(), "http" | "https") {
             bail!("UPSTREAM_BASE_URL must use http or https");
+        }
+        if !parsed.username().is_empty() || parsed.password().is_some() {
+            bail!("UPSTREAM_BASE_URL must not include credentials");
         }
 
         if parsed.query().is_some() || parsed.fragment().is_some() {
@@ -627,9 +660,9 @@ mod tests {
     }
 
     #[test]
-    fn bind_defaults_to_zero_zero_zero_zero() {
+    fn bind_defaults_to_loopback() {
         let config = Config::default();
-        assert_eq!(config.bind, "0.0.0.0");
+        assert_eq!(config.bind, "127.0.0.1");
     }
 
     #[test]

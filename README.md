@@ -45,10 +45,11 @@ task local-install
 ### Install with curl
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/m0n0x41d/anthropic-proxy-rs/main/install.sh | bash
+curl -fsSLo install.sh https://raw.githubusercontent.com/silviuk/Anthropic-Proxy-RS-Win/main/install.sh
+bash install.sh --cargo
 ```
 
-This installer uses `cargo install --git ... --locked` under the hood, so Rust/Cargo still needs to be present on the machine.
+Source installation requires Rust and Cargo. If a Linux or macOS binary is available for a CLI release tag, pass it with `--tag vX.Y.Z` to install the archive after SHA-256 verification.
 
 # Run from anywhere
 ```bash
@@ -88,7 +89,8 @@ anthropic-proxy --help
 | `--debug` | `-d` | Enable debug logging |
 | `--verbose` | `-v` | Enable verbose logging (logs full request/response bodies) |
 | `--port <PORT>` | `-p` | Port to listen on (overrides PORT env var) |
-| `--bind <ADDR>` | | Address to bind the listener to (overrides `ANTHROPIC_PROXY_BIND`, default `0.0.0.0`) |
+| `--bind <ADDR>` | | Address to bind the listener to (overrides `ANTHROPIC_PROXY_BIND`, default `127.0.0.1`) |
+| `--allow-lan` | | Allow a non-loopback listener when a client token is configured |
 | `--system-prompt-ignore <TEXT>` | | Remove one or more system prompt terms before forwarding upstream (repeat or separate with `;`) |
 | `--daemon` | | Run as background daemon |
 | `--pid-file <FILE>` | | PID file path (default: `/tmp/anthropic-proxy.pid`) |
@@ -103,9 +105,13 @@ Configuration can be set via environment variables or `.env` file:
 |----------|----------|---------|-------------|
 | `UPSTREAM_BASE_URL` | **Yes** | - | OpenAI-compatible endpoint URL |
 | `UPSTREAM_API_KEY` | No* | - | API key for upstream service |
-| `UPSTREAM_API_KEY_PASSTHROUGH` | No | `false` | Extract API key from incoming `x-api-key` header per request (`true`/`false`) |
+| `UPSTREAM_API_KEY_PASSTHROUGH` | No | `false` | Extract the upstream API key from incoming `x-api-key` or `Authorization: Bearer` headers per request (`true`/`false`) |
 | `PORT` | No | `3000` | Server port |
-| `ANTHROPIC_PROXY_BIND` | No | `0.0.0.0` | Listener bind address. Set to `127.0.0.1` to restrict access to localhost (recommended on shared networks). When bound to `0.0.0.0`, a warning is logged. |
+| `ANTHROPIC_PROXY_BIND` | No | `127.0.0.1` | Listener bind address. |
+| `ANTHROPIC_PROXY_ALLOW_LAN` | No | `false` | Allow a non-loopback listener when a client token is configured. |
+| `ANTHROPIC_PROXY_CLIENT_TOKEN` | For LAN | - | Use a random token of at least 24 characters. Clients send it in `X-Proxy-Token` for messages, models and metrics. |
+| `UPSTREAM_SHARE_KEY_WITH_FALLBACKS` | No | `false` | Give configured fallback origins the same upstream API key. |
+| `UPSTREAM_RETRY_POSTS` | No | `false` | Retry failed POSTs when the first server might already have processed the request. This can duplicate work or charges. |
 | `ANTHROPIC_PROXY_SYSTEM_PROMPT_IGNORE_TERMS` | No | - | System prompt terms to remove before forwarding upstream (`;` or newline separated) |
 | `ANTHROPIC_PROXY_MODEL_MAP` | No | - | Exact model remapping before the upstream call (`source=target;other=target`) |
 | `REASONING_MODEL` | No | (uses request model) | Model to use when extended thinking is enabled** |
@@ -115,6 +121,10 @@ Configuration can be set via environment variables or `.env` file:
 
 \* Required if your upstream endpoint needs authentication  
 \*\* The proxy automatically detects when a request has extended thinking enabled (via the `thinking` parameter in the request) and routes it to `REASONING_MODEL`. Standard requests without thinking use `COMPLETION_MODEL`. This allows you to use more powerful models for reasoning tasks and faster/cheaper models for simple completions. If not set, the model from the client request is used.
+
+Use a trusted private network or a TLS reverse proxy for remote clients. The proxy listener uses HTTP. Docker deployments that publish a port also need a non-loopback container bind, explicit LAN permission and a client token.
+
+Plain HTTP upstreams remain supported. They send request data and credentials in clear text. The proxy uses explicitly configured URLs, disables upstream redirects and skips cross-origin fallbacks that would need a credential unless sharing is enabled.
 
 `UPSTREAM_BASE_URL` accepts any of these forms:
 - Service base URL: `https://api.openai.com` -> `/v1/chat/completions`
