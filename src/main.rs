@@ -217,15 +217,21 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
     }
 
     #[cfg(windows)]
-    if cli.daemon_child {
-        std::fs::write(&cli.pid_file, std::process::id().to_string())?;
-    }
+    let shutdown_event = cli
+        .daemon_child
+        .then(|| daemon::register_worker(&cli.pid_file))
+        .transpose()?;
 
     tracing::info!("Listening on {}", addr);
     tracing::info!("Proxy ready to accept requests");
 
     axum::serve(listener, app)
-        .with_graceful_shutdown(async {
+        .with_graceful_shutdown(async move {
+            #[cfg(windows)]
+            if let Some(event) = shutdown_event {
+                event.wait().await;
+                return;
+            }
             let _ = tokio::signal::ctrl_c().await;
         })
         .await?;

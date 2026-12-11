@@ -112,4 +112,4 @@ pub use unix::{check_status, stop_daemon};
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
-pub use windows::{check_status, start, stop_daemon};
+pub use windows::{check_status, register_worker, start, stop_daemon};
