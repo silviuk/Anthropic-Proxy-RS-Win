@@ -659,7 +659,7 @@ namespace AnthropicProxyDesktop
                 httpWarning.Visible = httpUrls.Length > 0;
             };
             dismissHttp.CheckedChanged += delegate { httpNotice.Visible = !dismissHttp.Checked; };
-            shareKey.Text = "Share the API key with these fallback origins"; shareKey.AutoSize = true;
+            shareKey.Text = "Use this API key for all upstream URLs"; shareKey.AutoSize = true;
             retryPosts.Text = "Retry chat requests after an uncertain failure"; retryPosts.AutoSize = true;
             AddField(fields, "Failover", shareKey);
             AddField(fields, "", retryPosts);
