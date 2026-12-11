@@ -2,7 +2,7 @@
 
 set -euo pipefail
 
-DEFAULT_REPO="m0n0x41d/anthropic-proxy-rs"
+DEFAULT_REPO="silviuk/Anthropic-Proxy-RS-Win"
 DEFAULT_REPO_URL="https://github.com/$DEFAULT_REPO"
 DEFAULT_PACKAGE_NAME="anthropic-proxy"
 

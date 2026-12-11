@@ -2,7 +2,7 @@ name: Windows
 
 on:
   push:
-    branches: [main]
+    branches: [main, "ci/windows-*"]
   workflow_dispatch:
 
 permissions:
@@ -112,3 +112,28 @@ jobs:
         with:
           name: store-msix-package
           path: dist/*.msix
+
+  provenance:
+    if: github.ref == 'refs/heads/main'
+    needs: windows
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: anthropic-proxy-windows-x64
+          path: release
+      - uses: actions/download-artifact@v4
+        with:
+          name: store-msix-package
+          path: release
+      - uses: actions/attest-build-provenance@v3
+        with:
+          subject-path: |
+            release/*.zip
+            release/*-Setup.exe
+            release/*.msix

@@ -45,10 +45,11 @@ task local-install
 ### Install with curl
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/m0n0x41d/anthropic-proxy-rs/main/install.sh | bash
+curl -fsSLo install.sh https://raw.githubusercontent.com/silviuk/Anthropic-Proxy-RS-Win/main/install.sh
+bash install.sh --cargo
 ```
 
-This installer uses `cargo install --git ... --locked` under the hood, so Rust/Cargo still needs to be present on the machine.
+Source installation requires Rust and Cargo. If a Linux or macOS binary is available for a CLI release tag, pass it with `--tag vX.Y.Z` to install the archive after SHA-256 verification.
 
 # Run from anywhere
 ```bash
