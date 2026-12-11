@@ -46,7 +46,7 @@ clap = { version = "4.5", features = ["derive"] }
 
 # Server utilities
 tower = { version = "0.5", features = ["util"] }
-tower-http = { version = "0.6", features = ["trace", "cors"] }
+tower-http = { version = "0.6", features = ["trace"] }
 subtle = "2.6"
 
 # Async streams

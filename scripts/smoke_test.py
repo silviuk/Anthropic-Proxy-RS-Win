@@ -64,9 +64,12 @@ def free_port():
         return sock.getsockname()[1]
 
 
-def fetch(base, path, payload=None):
+def fetch(base, path, payload=None, token=None):
+    headers = {'Content-Type': 'application/json', 'x-api-key': 'smoke-secret'}
+    if token is not None:
+        headers['X-Proxy-Token'] = token
     req = urllib.request.Request(base + path, data=None if payload is None else json.dumps(payload).encode(),
-                                 headers={'Content-Type': 'application/json', 'x-api-key': 'smoke-secret'})
+                                 headers=headers)
     with urllib.request.urlopen(req, timeout=10) as response:
         return response.read().decode()
 
@@ -92,7 +95,8 @@ def run():
         env = {k: v for k, v in os.environ.items() if k not in (
             'UPSTREAM_BASE_URL', 'ANTHROPIC_PROXY_BASE_URL', 'UPSTREAM_API_KEY', 'OPENROUTER_API_KEY',
             'COMPLETION_MODEL', 'REASONING_MODEL', 'ANTHROPIC_PROXY_MODEL_MAP',
-            'UPSTREAM_API_KEY_PASSTHROUGH', 'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY')}
+            'UPSTREAM_API_KEY_PASSTHROUGH', 'ANTHROPIC_PROXY_CLIENT_TOKEN', 'ANTHROPIC_PROXY_ALLOW_LAN',
+            'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY')}
         env['NO_PROXY'] = '127.0.0.1,localhost'
         env['USERPROFILE' if os.name == 'nt' else 'HOME'] = directory
         port = free_port()
@@ -125,6 +129,24 @@ def run():
         finally:
             child.terminate()
             child.wait(timeout=10)
+        token = 'isolated-smoke-test-client-token'
+        child = subprocess.Popen(args, env=dict(env, ANTHROPIC_PROXY_CLIENT_TOKEN=token), cwd=directory)
+        try:
+            ready(base, child)
+            for path, body in (('/v1/models', None), ('/metrics', None), ('/v1/messages', request)):
+                try:
+                    fetch(base, path, body)
+                except urllib.error.HTTPError as error:
+                    assert error.code == 401, error
+                else:
+                    raise AssertionError(f'{path} accepted a request without the client token')
+            assert json.loads(fetch(base, '/v1/models', token=token))['data'][0]['id'] == 'test-model'
+        finally:
+            child.terminate()
+            child.wait(timeout=10)
+        nonlocal_config = subprocess.run(args + ['--bind', '0.0.0.0'], cwd=directory, env=env,
+                                         capture_output=True, timeout=10)
+        assert nonlocal_config.returncode != 0 and b'Non-loopback listeners require' in nonlocal_config.stderr
         pid = str(Path(directory) / 'daemon with spaces.pid')
         try:
             subprocess.run(args + ['--daemon', '--pid-file', pid], cwd=directory, env=env, check=True, timeout=20)
@@ -168,7 +190,7 @@ def run():
             assert 'smoke-secret' not in logs
             assert '\x1b[' not in logs, 'ANSI escapes in log file'
         upstream.shutdown()
-    print('PASS: CLI, health, models, messages, SSE, tools, model mapping, key passthrough, metrics, daemon lifecycle, opt-in request/response and stream logging')
+    print('PASS: CLI, health, models, messages, SSE, tools, model mapping, key passthrough, client authorization, loopback defaults, metrics, daemon lifecycle, opt-in request/response and stream logging')
 
 
 if __name__ == '__main__':

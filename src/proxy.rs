@@ -5,6 +5,7 @@ use crate::models::{anthropic, openai};
 use crate::translate::{pipeline, stream};
 use axum::{
     body::Body,
+    extract::rejection::JsonRejection,
     http::{HeaderMap, HeaderValue},
     response::{IntoResponse, Response},
     Extension, Json,
@@ -15,51 +16,66 @@ use reqwest::Client;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+const REQUEST_BUDGET: Duration = Duration::from_secs(300);
+const MODELS_BUDGET: Duration = Duration::from_secs(60);
+const STREAM_DURATION: Duration = Duration::from_secs(1800);
+const MAX_UPSTREAM_JSON: usize = 8 * 1024 * 1024;
+
 pub async fn proxy_handler(
     Extension(config): Extension<Arc<Config>>,
     Extension(client): Extension<Client>,
     headers: HeaderMap,
-    Json(req): Json<anthropic::AnthropicRequest>,
+    request: Result<Json<anthropic::AnthropicRequest>, JsonRejection>,
 ) -> ProxyResult<Response> {
+    let Json(req) = request.map_err(|error| {
+        if matches!(error, JsonRejection::JsonDataError(_)) {
+            return ProxyError::Transform(
+                "Unsupported or invalid message content or tool definition.".into(),
+            );
+        }
+        ProxyError::Transform("Expected a valid JSON request within the body size limit.".into())
+    })?;
     let is_streaming = req.stream.unwrap_or(false);
-    let start = Instant::now();
+    let api_key = upstream_key(&config, &headers)?;
 
-    let api_key = resolve_api_key(&config, &headers);
-
-    tracing::debug!("Received request for model: {}", req.model);
-    tracing::debug!("Streaming: {}", is_streaming);
-    metrics::request_started(is_streaming);
-
+    tracing::debug!(streaming = is_streaming, "Received chat request");
     if config.verbose {
         tracing::trace!(
             "Incoming Anthropic request: {}",
-            serde_json::to_string_pretty(&req).unwrap_or_default()
+            serde_json::to_string(&req)?
         );
     }
-
-    let policy = translation_policy(&config);
-    let openai_req = pipeline::translate_request(req, &policy)?;
-
+    let openai_req = pipeline::translate_request(req, &translation_policy(&config))?;
     if config.verbose {
         tracing::trace!(
             "Transformed OpenAI request: {}",
-            serde_json::to_string_pretty(&openai_req).unwrap_or_default()
+            serde_json::to_string(&openai_req)?
         );
     }
 
-    let result = if is_streaming {
-        handle_streaming(config, client, openai_req, api_key).await
-    } else {
-        handle_non_streaming(config, client, openai_req, api_key).await
-    };
-
-    let status = match &result {
-        Ok(resp) => resp.status().as_u16(),
-        Err(_) => 500,
-    };
-    metrics::request_finished(start, status, is_streaming);
-
-    result
+    let mut observation = metrics::RequestObservation::new(is_streaming);
+    let result = forward_chat(
+        &config,
+        &client,
+        openai_req,
+        api_key.as_deref(),
+        is_streaming,
+    )
+    .await;
+    match result {
+        Ok(response) => {
+            observation.status = response.status().as_u16();
+            let (parts, body) = response.into_parts();
+            let body = body.into_data_stream().inspect(move |_| {
+                let _ = &observation;
+            });
+            Ok(Response::from_parts(parts, Body::from_stream(body)))
+        }
+        Err(error) => {
+            observation.status = error.status().as_u16();
+            Err(error)
+        }
+    }
 }
 
 pub async fn list_models_handler(
@@ -67,66 +83,37 @@ pub async fn list_models_handler(
     Extension(client): Extension<Client>,
     headers: HeaderMap,
 ) -> ProxyResult<Response> {
-    let api_key = resolve_api_key(&config, &headers);
-    let urls = config.models_urls();
-    let mut last_err = None;
-
-    for url in &urls {
-        tracing::debug!("Fetching models from {}", url);
-
-        let mut req_builder = client.get(url).timeout(Duration::from_secs(60));
-        if let Some(ref key) = api_key {
-            req_builder = req_builder.header("Authorization", format!("Bearer {}", key));
-        }
-
-        match req_builder.send().await {
-            Ok(response) if response.status().is_success() => {
-                let openai_resp: openai::ModelsListResponse = response.json().await?;
-                let anthropic_resp = pipeline::translate_models_list(openai_resp);
-                return Ok(Json(anthropic_resp).into_response());
-            }
-            Ok(response) => {
-                let status = response.status();
-                let error_text = response
-                    .text()
-                    .await
-                    .unwrap_or_else(|_| "Unknown error".to_string());
-                tracing::warn!("Upstream {} returned {}", url, status);
-                if config.verbose {
-                    tracing::trace!("Upstream error response: {}", error_text);
-                }
-                if is_retriable_status(status.as_u16()) {
-                    last_err = Some(format!("Upstream returned {}: {}", status, error_text));
-                    continue;
-                }
-                return Err(ProxyError::Upstream(format!(
-                    "Upstream returned {}: {}",
-                    status, error_text
-                )));
-            }
-            Err(err) => {
-                tracing::warn!("Failed to reach {}: {:?}", url, err);
-                last_err = Some(format!("HTTP error: {}", err));
-                continue;
-            }
-        }
-    }
-
-    Err(ProxyError::Upstream(
-        last_err.unwrap_or_else(|| "All upstreams failed".to_string()),
-    ))
+    let api_key = upstream_key(&config, &headers)?;
+    let response = send_upstream(&config, &client, api_key.as_deref(), None, false).await?;
+    let upstream: openai::ModelsListResponse = bounded_json(response).await?;
+    Ok(Json(pipeline::translate_models_list(upstream)).into_response())
 }
 
 fn resolve_api_key(config: &Config, headers: &HeaderMap) -> Option<String> {
-    if config.passthrough_api_key {
-        headers
-            .get("x-api-key")
-            .and_then(|v| v.to_str().ok())
-            .filter(|s| !s.is_empty())
-            .map(ToOwned::to_owned)
-    } else {
-        config.api_key.clone()
+    if !config.passthrough_api_key {
+        return config.api_key.clone();
     }
+    headers
+        .get("x-api-key")
+        .and_then(|value| value.to_str().ok())
+        .filter(|value| !value.is_empty())
+        .or_else(|| {
+            let bearer = headers
+                .get(axum::http::header::AUTHORIZATION)?
+                .to_str()
+                .ok()?;
+            let (scheme, key) = bearer.split_once(' ')?;
+            (scheme.eq_ignore_ascii_case("bearer") && !key.trim().is_empty()).then_some(key.trim())
+        })
+        .map(ToOwned::to_owned)
+}
+
+fn upstream_key(config: &Config, headers: &HeaderMap) -> ProxyResult<Option<String>> {
+    let key = resolve_api_key(config, headers);
+    if config.passthrough_api_key && key.is_none() {
+        return Err(ProxyError::Unauthorized);
+    }
+    Ok(key)
 }
 
 fn translation_policy(config: &Config) -> pipeline::TranslationPolicy {
@@ -138,206 +125,198 @@ fn translation_policy(config: &Config) -> pipeline::TranslationPolicy {
     }
 }
 
-fn is_retriable_status(status: u16) -> bool {
-    matches!(status, 429 | 500..=599)
+fn can_send_key(
+    primary: &reqwest::Url,
+    candidate: &reqwest::Url,
+    has_key: bool,
+    share_key: bool,
+) -> bool {
+    !has_key || share_key || candidate.origin() == primary.origin()
 }
 
-async fn handle_non_streaming(
-    config: Arc<Config>,
-    client: Client,
-    openai_req: openai::OpenAIRequest,
-    api_key: Option<String>,
-) -> ProxyResult<Response> {
-    let urls = config.chat_completions_urls();
-    let mut last_err = None;
+async fn send_upstream(
+    config: &Config,
+    client: &Client,
+    key: Option<&str>,
+    request: Option<&openai::OpenAIRequest>,
+    streaming: bool,
+) -> ProxyResult<reqwest::Response> {
+    let chat = request.is_some();
+    let endpoint = if chat { "chat_completions" } else { "models" };
+    let urls = if chat {
+        config.chat_completions_urls()
+    } else {
+        config.models_urls()
+    };
+    let primary = reqwest::Url::parse(&urls[0])
+        .map_err(|_| ProxyError::Config("Invalid upstream URL".into()))?;
+    let deadline = tokio::time::Instant::now() + if chat { REQUEST_BUDGET } else { MODELS_BUDGET };
+    let timeout = || ProxyError::UpstreamTimeout;
+    let mut last_error = ProxyError::Upstream("No compatible upstream responded.".into());
 
-    for url in &urls {
-        tracing::debug!(
-            "Sending non-streaming request to {} (model: {})",
-            url,
-            openai_req.model
-        );
-
-        let mut req_builder = client
-            .post(url)
-            .json(&openai_req)
-            .timeout(Duration::from_secs(300));
-
-        if let Some(ref key) = api_key {
-            req_builder = req_builder.header("Authorization", format!("Bearer {}", key));
+    for (index, url) in urls.into_iter().enumerate() {
+        let url = reqwest::Url::parse(&url)
+            .map_err(|_| ProxyError::Config("Invalid upstream URL".into()))?;
+        if !can_send_key(&primary, &url, key.is_some(), config.share_upstream_key) {
+            tracing::warn!(
+                upstream = index + 1,
+                "Skipped fallback because sharing a credential with its origin is disabled"
+            );
+            continue;
         }
-
-        let upstream_start = Instant::now();
-        let response = match req_builder.send().await {
-            Ok(resp) => {
-                metrics::upstream_latency(
-                    upstream_start.elapsed().as_secs_f64(),
-                    "chat_completions",
-                );
-                resp
+        let remaining = deadline
+            .checked_duration_since(tokio::time::Instant::now())
+            .ok_or_else(timeout)?;
+        let builder = match request {
+            Some(body) => client.post(url).json(body),
+            None => client.get(url),
+        };
+        let builder = if let Some(key) = key {
+            builder.bearer_auth(key)
+        } else {
+            builder
+        };
+        let started = Instant::now();
+        let response = tokio::time::timeout_at(
+            deadline,
+            builder
+                .timeout(if streaming {
+                    STREAM_DURATION
+                } else {
+                    remaining
+                })
+                .send(),
+        )
+        .await
+        .map_err(|_| timeout())?;
+        let response = match response {
+            Ok(response) => {
+                metrics::upstream_latency(started.elapsed().as_secs_f64(), endpoint);
+                response
             }
-            Err(err) => {
-                tracing::warn!("Failed to reach {}: {:?}", url, err);
-                metrics::upstream_error("chat_completions");
-                last_err = Some(ProxyError::Http(err));
-                continue;
+            Err(error) => {
+                tracing::warn!(
+                    upstream = index + 1,
+                    timeout = error.is_timeout(),
+                    connect = error.is_connect(),
+                    "Upstream request failed"
+                );
+                metrics::upstream_error(endpoint);
+                let safe_retry = !chat || config.retry_posts || error.is_connect();
+                last_error = if error.is_timeout() {
+                    timeout()
+                } else {
+                    ProxyError::Http(error.without_url())
+                };
+                if safe_retry {
+                    continue;
+                }
+                return Err(last_error);
             }
         };
-
-        if !response.status().is_success() {
-            let status = response.status();
-            let error_text = response
-                .text()
-                .await
-                .unwrap_or_else(|_| "Unknown error".to_string());
-            tracing::warn!("Upstream {} returned {}", url, status);
-            if config.verbose {
-                tracing::trace!("Upstream error response: {}", error_text);
-            }
-            metrics::upstream_error("chat_completions");
-
-            if is_retriable_status(status.as_u16()) {
-                last_err = Some(ProxyError::Upstream(format!(
-                    "Upstream returned {}: {}",
-                    status, error_text
-                )));
-                continue;
-            }
-            return Err(ProxyError::Upstream(format!(
-                "Upstream returned {}: {}",
-                status, error_text
-            )));
+        let status = response.status();
+        if status.is_success() {
+            return Ok(response);
         }
-
-        let openai_resp: openai::OpenAIResponse = response.json().await?;
-
-        metrics::tokens(
-            openai_resp.usage.prompt_tokens,
-            openai_resp.usage.completion_tokens,
-            &openai_req.model,
-        );
-
-        if config.verbose {
-            tracing::trace!(
-                "Received OpenAI response: {}",
-                serde_json::to_string_pretty(&openai_resp).unwrap_or_default()
-            );
+        tracing::warn!(upstream = index + 1, %status, "Upstream rejected the request");
+        metrics::upstream_error(endpoint);
+        last_error = ProxyError::Upstream(format!(
+            "Upstream rejected the request (HTTP {}).",
+            status.as_u16()
+        ));
+        if status.as_u16() == 429 || (status.is_server_error() && (!chat || config.retry_posts)) {
+            continue;
         }
-
-        let anthropic_resp = pipeline::translate_response(openai_resp, &openai_req.model)?;
-
-        if config.verbose {
-            tracing::trace!(
-                "Transformed Anthropic response: {}",
-                serde_json::to_string_pretty(&anthropic_resp).unwrap_or_default()
-            );
-        }
-
-        return Ok(Json(anthropic_resp).into_response());
+        return Err(last_error);
     }
-
-    Err(last_err.unwrap_or_else(|| ProxyError::Upstream("All upstreams failed".to_string())))
+    Err(last_error)
 }
 
-async fn handle_streaming(
-    config: Arc<Config>,
-    client: Client,
-    openai_req: openai::OpenAIRequest,
-    api_key: Option<String>,
+async fn bounded_json<T: serde::de::DeserializeOwned>(
+    response: reqwest::Response,
+) -> ProxyResult<T> {
+    let too_large = || ProxyError::Upstream("Upstream response exceeds the size limit.".into());
+    if response
+        .content_length()
+        .is_some_and(|length| length > MAX_UPSTREAM_JSON as u64)
+    {
+        return Err(too_large());
+    }
+    let mut bytes = Vec::new();
+    let mut stream = response.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|error| {
+            if error.is_timeout() {
+                ProxyError::UpstreamTimeout
+            } else {
+                ProxyError::Http(error.without_url())
+            }
+        })?;
+        if chunk.len() > MAX_UPSTREAM_JSON - bytes.len() {
+            return Err(too_large());
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    serde_json::from_slice(&bytes)
+        .map_err(|_| ProxyError::Upstream("Upstream returned an invalid response.".into()))
+}
+
+async fn forward_chat(
+    config: &Config,
+    client: &Client,
+    request: openai::OpenAIRequest,
+    key: Option<&str>,
+    streaming: bool,
 ) -> ProxyResult<Response> {
-    let urls = config.chat_completions_urls();
-    let mut last_err = None;
-
-    for url in &urls {
-        tracing::debug!(
-            "Sending streaming request to {} (model: {})",
-            url,
-            openai_req.model
-        );
-
-        let mut req_builder = client
-            .post(url)
-            .json(&openai_req)
-            .timeout(Duration::from_secs(300));
-
-        if let Some(ref key) = api_key {
-            req_builder = req_builder.header("Authorization", format!("Bearer {}", key));
-        }
-
-        let upstream_start = Instant::now();
-        let response = match req_builder.send().await {
-            Ok(resp) => {
-                metrics::upstream_latency(
-                    upstream_start.elapsed().as_secs_f64(),
-                    "chat_completions",
-                );
-                resp
-            }
-            Err(err) => {
-                tracing::warn!("Failed to reach {}: {:?}", url, err);
-                metrics::upstream_error("chat_completions");
-                last_err = Some(ProxyError::Http(err));
-                continue;
-            }
-        };
-
-        if !response.status().is_success() {
-            let status = response.status();
-            let error_text = response
-                .text()
-                .await
-                .unwrap_or_else(|_| "Unknown error".to_string());
-            tracing::warn!("Upstream {} returned {}", url, status);
-            if config.verbose {
-                tracing::trace!("Upstream error response: {}", error_text);
-            }
-            metrics::upstream_error("chat_completions");
-
-            if is_retriable_status(status.as_u16()) {
-                last_err = Some(ProxyError::Upstream(format!(
-                    "Upstream returned {}: {}",
-                    status, error_text
-                )));
-                continue;
-            }
-            return Err(ProxyError::Upstream(format!(
-                "Upstream returned {}: {}",
-                status, error_text
-            )));
-        }
-
-        let verbose = config.verbose;
-        let upstream = response.bytes_stream().inspect(move |chunk| {
+    let response = send_upstream(config, client, key, Some(&request), streaming).await?;
+    let verbose = config.verbose;
+    if streaming {
+        let upstream = response.bytes_stream().inspect(move |result| {
             if verbose {
-                if let Ok(bytes) = chunk {
+                if let Ok(bytes) = result {
                     tracing::trace!("Received OpenAI stream: {}", String::from_utf8_lossy(bytes));
                 }
             }
         });
-        let sse_stream =
-            create_sse_stream(upstream, openai_req.model.clone()).inspect(move |chunk| {
-                if verbose {
-                    if let Ok(bytes) = chunk {
-                        tracing::trace!(
-                            "Transformed Anthropic stream: {}",
-                            String::from_utf8_lossy(bytes)
-                        );
-                    }
+        let stream = create_sse_stream(upstream, request.model).inspect(move |result| {
+            if verbose {
+                if let Ok(bytes) = result {
+                    tracing::trace!(
+                        "Transformed Anthropic stream: {}",
+                        String::from_utf8_lossy(bytes)
+                    );
                 }
-            });
-
-        let mut headers = HeaderMap::new();
-        headers.insert(
-            "Content-Type",
-            HeaderValue::from_static("text/event-stream"),
-        );
-        headers.insert("Cache-Control", HeaderValue::from_static("no-cache"));
-        headers.insert("Connection", HeaderValue::from_static("keep-alive"));
-
-        return Ok((headers, Body::from_stream(sse_stream)).into_response());
+            }
+        });
+        let headers = [
+            (
+                "content-type",
+                HeaderValue::from_static("text/event-stream"),
+            ),
+            ("cache-control", HeaderValue::from_static("no-cache")),
+        ];
+        return Ok((headers, Body::from_stream(stream)).into_response());
     }
-
-    Err(last_err.unwrap_or_else(|| ProxyError::Upstream("All upstreams failed".to_string())))
+    let upstream: openai::OpenAIResponse = bounded_json(response).await?;
+    metrics::tokens(
+        upstream.usage.prompt_tokens,
+        upstream.usage.completion_tokens,
+    );
+    if verbose {
+        tracing::trace!(
+            "Received OpenAI response: {}",
+            serde_json::to_string(&upstream)?
+        );
+    }
+    let translated = pipeline::translate_response(upstream, &request.model)
+        .map_err(|_| ProxyError::Upstream("Upstream returned an incomplete response.".into()))?;
+    if verbose {
+        tracing::trace!(
+            "Transformed Anthropic response: {}",
+            serde_json::to_string(&translated)?
+        );
+    }
+    Ok(Json(translated).into_response())
 }
 
 fn serialize_event(event: &anthropic::StreamEvent) -> String {
@@ -388,15 +367,15 @@ fn create_sse_stream(
                                         yield Ok(Bytes::from(serialize_event(&event)));
                                     }
                                 } else {
-                                    tracing::debug!("Ignoring unrecognized upstream stream chunk: {}", data);
+                                    tracing::debug!("Ignoring unrecognized upstream stream chunk");
                                 }
                             }
                         }
                     }
                 }
-                Err(e) => {
-                    tracing::error!("Stream error: {}", e);
-                    for event in stream::translate_error(format!("Stream error: {}", e)) {
+                Err(_) => {
+                    tracing::error!("Upstream stream interrupted");
+                    for event in stream::translate_error("Upstream stream interrupted".into()) {
                         yield Ok(Bytes::from(serialize_event(&event)));
                     }
                     break;
