@@ -20,6 +20,7 @@ const REQUEST_BUDGET: Duration = Duration::from_secs(300);
 const MODELS_BUDGET: Duration = Duration::from_secs(60);
 const STREAM_DURATION: Duration = Duration::from_secs(1800);
 const MAX_UPSTREAM_JSON: usize = 8 * 1024 * 1024;
+const MAX_STREAM_FRAME: usize = 1024 * 1024;
 
 pub async fn proxy_handler(
     Extension(config): Extension<Arc<Config>>,
@@ -334,53 +335,72 @@ fn create_sse_stream(
     fallback_model: String,
 ) -> impl Stream<Item = Result<Bytes, std::io::Error>> + Send {
     async_stream::stream! {
-        let mut buffer = String::new();
+        let mut line = Vec::new();
+        let mut data = Vec::new();
         let mut state = stream::initial_state(fallback_model);
-
+        let mut failure = "Upstream stream ended before a complete response.";
         tokio::pin!(upstream);
 
-        while let Some(chunk) = upstream.next().await {
-            match chunk {
-                Ok(bytes) => {
-                    let text = String::from_utf8_lossy(&bytes);
-                    buffer.push_str(&text);
+        'upstream: while let Some(chunk) = upstream.next().await {
+            let Ok(bytes) = chunk else {
+                failure = "The upstream connection closed with a stream error.";
+                break;
+            };
+            for part in bytes.split_inclusive(|byte| *byte == b'\n') {
+                if part.len() > MAX_STREAM_FRAME - line.len() {
+                    failure = "An upstream stream line exceeded the size limit.";
+                    break 'upstream;
+                }
+                line.extend_from_slice(part);
+                if !line.ends_with(b"\n") {
+                    continue;
+                }
+                line.pop();
+                if line.ends_with(b"\r") { line.pop(); }
 
-                    while let Some(pos) = buffer.find("\n\n") {
-                        let line = buffer[..pos].to_string();
-                        buffer = buffer[pos + 2..].to_string();
-
-                        if line.trim().is_empty() {
-                            continue;
+                if line.is_empty() && !data.is_empty() {
+                    if data == b"[DONE]" {
+                        for event in stream::translate_done(&mut state) {
+                            yield Ok(Bytes::from(serialize_event(&event)));
                         }
-
-                        for l in line.lines() {
-                            if let Some(data) = l.strip_prefix("data: ") {
-                                if data.trim() == "[DONE]" {
-                                    for event in stream::translate_done(&mut state) {
-                                        yield Ok(Bytes::from(serialize_event(&event)));
-                                    }
-                                    continue;
-                                }
-
-                                if let Ok(chunk) = serde_json::from_str::<openai::StreamChunk>(data) {
-                                    for event in stream::translate_chunk(&mut state, &chunk) {
-                                        yield Ok(Bytes::from(serialize_event(&event)));
-                                    }
-                                } else {
-                                    tracing::debug!("Ignoring unrecognized upstream stream chunk");
-                                }
+                        return;
+                    }
+                    match serde_json::from_slice::<openai::StreamChunk>(&data) {
+                        Ok(chunk) => {
+                            for event in stream::translate_chunk(&mut state, &chunk) {
+                                yield Ok(Bytes::from(serialize_event(&event)));
                             }
+                            if stream::has_ended(&state) { return; }
+                        }
+                        Err(_) => {
+                            failure = "Upstream sent an invalid stream event.";
+                            break 'upstream;
                         }
                     }
-                }
-                Err(_) => {
-                    tracing::error!("Upstream stream interrupted");
-                    for event in stream::translate_error("Upstream stream interrupted".into()) {
-                        yield Ok(Bytes::from(serialize_event(&event)));
+                    data.clear();
+                } else if let Some(value) = line.strip_prefix(b"data:") {
+                    let value = value.strip_prefix(b" ").unwrap_or(value);
+                    let separator = usize::from(!data.is_empty());
+                    if value.len() + separator > MAX_STREAM_FRAME - data.len() {
+                        failure = "An upstream stream event exceeded the size limit.";
+                        break 'upstream;
                     }
-                    break;
+                    if separator != 0 { data.push(b'\n'); }
+                    data.extend_from_slice(value);
                 }
+                line.clear();
             }
+        }
+        let complete = failure == "Upstream stream ended before a complete response."
+            && line.is_empty() && data.is_empty() && stream::has_finish(&state);
+        let events = if complete {
+            stream::translate_done(&mut state)
+        } else {
+            tracing::warn!("{failure}");
+            stream::translate_error(failure.to_string())
+        };
+        for event in events {
+            yield Ok(Bytes::from(serialize_event(&event)));
         }
     }
 }
@@ -692,7 +712,7 @@ mod tests {
         let events = collect_events(chunks, "fallback").await;
         assert_eq!(events[1]["content_block"]["type"], "tool_use");
         assert_eq!(events[1]["content_block"]["id"], "call_abc");
-        assert_eq!(events[5]["delta"]["stop_reason"], "tool_use");
+        assert_eq!(events[4]["delta"]["stop_reason"], "tool_use");
     }
 
     #[tokio::test]
