@@ -8,6 +8,7 @@ mod models;
 mod proxy;
 mod translate;
 
+use anyhow::Context;
 use axum::{
     routing::{get, post},
     Extension, Router,
@@ -44,10 +45,16 @@ fn main() -> anyhow::Result<()> {
             return Ok(());
         }
     } else {
-        eprintln!("Starting proxy in foreground mode");
+        #[cfg(windows)]
+        let foreground = !cli.daemon_child;
+        #[cfg(not(windows))]
+        let foreground = true;
+        if foreground {
+            eprintln!("Starting proxy in foreground mode");
+        }
     }
 
-    let runtime = tokio::runtime::Runtime::new()?;
+    let runtime = tokio::runtime::Runtime::new().context("Could not initialize the async runtime")?;
     runtime.block_on(async_main(cli))
 }
 
@@ -141,13 +148,15 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
         tracing::info!("Model map: {}", entries);
     }
 
+    tracing::info!("Initializing proxy metrics");
     let metrics_handle = metrics::install();
-
+    tracing::info!("Initializing upstream HTTP client");
     let client = Client::builder()
         .timeout(std::time::Duration::from_secs(300))
         .connect_timeout(std::time::Duration::from_secs(10))
         .pool_max_idle_per_host(10)
-        .build()?;
+        .build()
+        .context("Could not initialize the upstream HTTP client")?;
 
     let config = Arc::new(config);
 
@@ -173,7 +182,9 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
         .layer(cors);
 
     let addr = format!("{}:{}", config.bind, config.port);
-    let listener = tokio::net::TcpListener::bind(&addr).await?;
+    let listener = tokio::net::TcpListener::bind(&addr)
+        .await
+        .with_context(|| format!("Could not listen on {addr}"))?;
 
     if config.bind == "0.0.0.0" {
         tracing::warn!(

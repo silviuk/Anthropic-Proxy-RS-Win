@@ -16,7 +16,7 @@ using Microsoft.Win32;
 
 [assembly: System.Runtime.Versioning.TargetFramework(".NETFramework,Version=v4.8", FrameworkDisplayName = ".NET Framework 4.8")]
 [assembly: System.Reflection.AssemblyTitle("Anthropic-Proxy-RS-Win")]
-[assembly: System.Reflection.AssemblyVersion("1.5.5.0")]
+[assembly: System.Reflection.AssemblyVersion("1.5.6.0")]
 
 namespace AnthropicProxyDesktop
 {
@@ -244,9 +244,9 @@ namespace AnthropicProxyDesktop
             info.WorkingDirectory = DirectoryPath;
             info.UseShellExecute = false;
             info.CreateNoWindow = true;
-            // Management commands never spawn a detached child, so their actual
-            // stderr can be captured safely. Keep daemon startup free of pipes.
-            info.RedirectStandardError = settings == null;
+            // The Windows daemon redirects all of its worker's streams to
+            // files or NUL. The worker does not keep this stderr pipe open.
+            info.RedirectStandardError = true;
             string previousLog = settings == null ? "" : ReadLog();
             if (settings != null)
             {
@@ -268,37 +268,51 @@ namespace AnthropicProxyDesktop
             }
             if (settings != null && !settings.Background)
             {
-                foreground = Process.Start(info);
-                for (int i = 0; i < 200; i++)
-                {
-                    if (foreground.HasExited) throw new Exception("The foreground proxy exited. Open Logs for details.");
-                    if (IsRunning()) return "";
-                    Thread.Sleep(50);
+                var process = Process.Start(info);
+                try {
+                    var diagnostic = process.StandardError.ReadToEndAsync();
+                    for (int i = 0; i < 200; i++) {
+                        if (process.WaitForExit(50)) throw CommandFailure("start", process.ExitCode, diagnostic, previousLog);
+                        if (IsRunning()) {
+                            if (foreground != null) foreground.Dispose();
+                            foreground = process;
+                            return "";
+                        }
+                    }
+                    process.Kill();
+                    process.WaitForExit();
+                    throw new Exception("The foreground proxy did not become ready. Open Logs for details.");
+                } finally {
+                    if (foreground != process) process.Dispose();
                 }
-                foreground.Kill(); foreground.WaitForExit();
-                throw new Exception("The foreground proxy did not become ready. Open Logs for details.");
             }
             using (Process process = Process.Start(info))
             {
                 Trace("Command: process started; waiting for exit");
-                Task<string> diagnostic = settings == null ? process.StandardError.ReadToEndAsync() : null;
+                Task<string> diagnostic = process.StandardError.ReadToEndAsync();
                 if (!process.WaitForExit(20000)) { process.Kill(); throw new Exception("The proxy command timed out. Check Logs and the current status."); }
                 Trace("Command: exited with " + process.ExitCode);
                 if (process.ExitCode != 0)
                 {
-                    string details = diagnostic != null && diagnostic.Wait(1000) ? diagnostic.Result : "";
-                    if (settings != null) {
-                        string currentLog = ReadLog();
-                        // Historical request failures are not startup diagnostics.
-                        details = currentLog.StartsWith(previousLog, StringComparison.Ordinal) ? currentLog.Substring(previousLog.Length) :
-                            currentLog == previousLog ? "" : currentLog;
-                    }
-                    if (String.IsNullOrWhiteSpace(details)) details = "No new diagnostic output was recorded. Open Logs to inspect proxy activity.";
                     string action = settings != null ? "start" : arguments.StartsWith("stop ", StringComparison.Ordinal) ? "stop" : "run the command for";
-                    throw new ProxyCommandException("Could not " + action + " the proxy (exit code " + process.ExitCode + ").", details);
+                    throw CommandFailure(action, process.ExitCode, diagnostic, settings != null ? previousLog : null);
                 }
                 return "";
             }
+        }
+        ProxyCommandException CommandFailure(string action, int exitCode, Task<string> diagnostic, string previousLog)
+        {
+            string details = diagnostic.Wait(1000) ? diagnostic.Result.Trim() : "";
+            bool accessViolation = exitCode == unchecked((int)0xC0000005) ||
+                details.IndexOf("0xc0000005", StringComparison.OrdinalIgnoreCase) >= 0;
+            if (previousLog != null) {
+                string log = ReadLog();
+                if (log.StartsWith(previousLog, StringComparison.Ordinal)) log = log.Substring(previousLog.Length);
+                if (!String.IsNullOrWhiteSpace(log)) details = (details + Environment.NewLine + log).Trim();
+            }
+            if (details.Length == 0) details = "No new diagnostic output was recorded. Open Logs to inspect proxy activity.";
+            string reason = accessViolation ? "Windows access violation 0xC0000005" : "exit code " + exitCode;
+            return new ProxyCommandException("Could not " + action + " the proxy (" + reason + ").", details);
         }
         internal string Help()
         {
@@ -400,7 +414,8 @@ namespace AnthropicProxyDesktop
         readonly RichTextBox logs = new RichTextBox();
         readonly PageSwitcher tabs = new PageSwitcher();
         readonly System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer();
-        bool busy, polling, exitRequested;
+        bool busy, checkingStatus, exitRequested;
+        Task statusRefresh = Task.FromResult(0);
         readonly bool automation;
         readonly NotifyIcon tray = new NotifyIcon();
         readonly ContextMenuStrip trayMenu = new ContextMenuStrip();
@@ -559,10 +574,7 @@ namespace AnthropicProxyDesktop
             foreach (Button button in new[] { apply, toggle, statusButton }) { button.AutoSize = true; button.Padding = new Padding(8, 5, 8, 5); actions.Controls.Add(button); }
             apply.Click += async delegate { await ApplyAsync(); };
             toggle.Click += async delegate { await ToggleAsync(); };
-            statusButton.Click += async delegate {
-                if (!appliedAutostart.HasValue) await LoadAutostartAsync();
-                await RefreshStatusAsync(); RefreshLogs();
-            };
+            statusButton.Click += async delegate { await CheckStatusAsync(); };
             var footer = new TableLayoutPanel { Dock = DockStyle.Fill, AutoSize = true, ColumnCount = 2 };
             footer.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50)); footer.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50));
             footer.Controls.Add(actions, 0, 0);
@@ -612,7 +624,9 @@ namespace AnthropicProxyDesktop
         }
         internal Color StatusColor { get { return status.ForeColor; } }
         internal Button StartStopButton { get { return toggle; } }
+        internal Button StatusButton { get { return statusButton; } }
         internal Label StatusLabel { get { return status; } }
+        internal string StatusFeedback { get { return feedback.Text; } }
         internal void ApplyDialogTheme(Form dialog)
         {
             ThemeControl(dialog, BackColor, ForeColor, apiKey.BackColor, lastDark == true, SystemInformation.HighContrast);
@@ -824,10 +838,27 @@ namespace AnthropicProxyDesktop
             // Disabling a WinForms autocomplete ComboBox can reset its typed text.
             foreach (Control control in new Control[] { apply, toggle, statusButton, saveProfile, loadProfile, renameProfile, importProfile, exportProfile }) control.Enabled = !value;
         }
-        internal async Task RefreshStatusAsync()
+        internal async Task CheckStatusAsync()
         {
-            if (polling || busy || IsDisposed) return;
-            polling = true;
+            if (checkingStatus || busy || IsDisposed) return;
+            checkingStatus = true;
+            feedback.Text = "Checking proxy status...";
+            try {
+                if (!appliedAutostart.HasValue) await LoadAutostartAsync();
+                await RefreshStatusAsync();
+                if (IsDisposed || busy) return;
+                feedback.Text = "Status checked at " + DateTime.Now.ToString("T") + ".";
+                RefreshLogs();
+            } finally { checkingStatus = false; }
+        }
+        internal Task RefreshStatusAsync()
+        {
+            if (busy || IsDisposed) return Task.FromResult(0);
+            if (statusRefresh.IsCompleted) statusRefresh = UpdateStatusAsync();
+            return statusRefresh;
+        }
+        async Task UpdateStatusAsync()
+        {
             try
             {
                 var state = await Task.Run(delegate {
@@ -840,12 +871,11 @@ namespace AnthropicProxyDesktop
                 string warningDetails = warningMessage.Length > 0 ? warningMessage : autostartWarning;
                 bool warning = warningDetails.Length > 0 || (running && state.Warning);
                 SetIndicator(warning ? State.Warning : running ? State.Running : State.Stopped,
-                    warning ? (running ? "Running with warning • " : "Warning • ") + (warningDetails.Length > 0 ? warningDetails : "Open Logs for details.") :
+                    warning ? (running ? "Running with warning • " : "Stopped with warning • ") + (warningDetails.Length > 0 ? warningDetails : "Open Logs for details.") :
                     running ? "Running • Choose Apply to use changes to this form." : "Stopped • Choose Start when ready.");
                 toggle.Text = running ? "Stop" : "Start"; trayStop.Enabled = running; trayStart.Enabled = !running;
             }
             catch (Exception error) { if (!IsDisposed) SetIndicator(State.Warning, "Status unavailable: " + error.Message); }
-            finally { polling = false; }
         }
         void TryAction(Action action) { try { action(); } catch (Exception error) { ShowError(error); } }
         void ShowError(Exception error)
@@ -950,12 +980,7 @@ namespace AnthropicProxyDesktop
                         } finally { PackagedStartup.SetEnabled(false); }
                         if (PackagedStartup.Enabled) throw new Exception("Packaged autostart did not disable.");
                     }).GetAwaiter().GetResult();
-                    using (var window = new MainWindow(control: new Controller(Path.Combine(args[1], "package-runtime"), Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "anthropic-proxy.exe")), automation: true)) {
-                        window.Show(); Application.DoEvents();
-                        if (!window.TrayVisible) throw new Exception("Packaged tray icon did not initialize.");
-                        window.Close();
-                    }
-                    File.WriteAllText(Path.Combine(args[1], "msix-runtime-result.txt"), "PASS: package identity, autostart off by default, enable and disable, native window and tray initialization.");
+                    DesktopTests.RunPackaged(args[1], Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "anthropic-proxy.exe"));
                     return 0;
                 }
                 if (args.Length > 0 && args[0] == "--installer-preview") { DesktopTests.PreviewInstaller(args[1], args[2]); return 0; }

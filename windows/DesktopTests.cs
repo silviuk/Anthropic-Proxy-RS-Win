@@ -121,6 +121,44 @@ namespace AnthropicProxyDesktop
             Require(controller.Profiles.Load(imported).GetKey() == settings.GetKey(), "Explicit key export did not round-trip");
             controller.Profiles.Load("Default");
         }
+        internal static void RunPackaged(string output, string binary)
+        {
+            var reservation = new TcpListener(IPAddress.Loopback, 0);
+            reservation.Start();
+            int port = ((IPEndPoint)reservation.LocalEndpoint).Port;
+            reservation.Stop();
+            var controller = new Controller(Path.Combine(output, "package-runtime"), binary);
+            var settings = new Settings { Upstream = "http://127.0.0.1:8081", Port = port, Passthrough = true };
+            controller.Save(settings);
+            using (var window = new MainWindow(controller, true)) {
+                Exception failure = null;
+                window.Shown += async delegate {
+                    try {
+                        Require(window.TrayVisible, "Packaged tray icon did not initialize");
+                        foreach (bool background in new[] { true, false }) {
+                            settings.Background = background;
+                            controller.Save(settings);
+                            await window.StartSavedAsync();
+                            Require(controller.HasForeground == !background, "Packaged proxy started in the wrong mode");
+                            using (var client = new WebClient())
+                                Require(await client.DownloadStringTaskAsync("http://127.0.0.1:" + port + "/health") == "OK", "Packaged proxy did not serve health requests");
+                            await window.ToggleAsync();
+                            Require(!controller.IsRunning(), "Packaged proxy did not stop");
+                        }
+                        window.StatusButton.PerformClick();
+                        for (int attempt = 0; attempt < 100 && !window.StatusFeedback.StartsWith("Status checked at "); attempt++)
+                            await Task.Delay(50);
+                        Require(window.StatusFeedback.StartsWith("Status checked at ") && window.StatusLabel.Text.StartsWith("Stopped"), "Packaged Status button did not confirm the stopped state");
+                    } catch (Exception error) { failure = error; }
+                    finally { window.Close(); }
+                };
+                try { Application.Run(window); }
+                finally { controller.Stop(); }
+                if (failure != null) throw failure;
+            }
+            File.WriteAllText(Path.Combine(output, "msix-runtime-result.txt"),
+                "PASS: package identity, autostart off by default, enable and disable, native window and tray, background and foreground start/health/stop, and Status button feedback.");
+        }
         internal static void Run(string[] args)
         {
             string binary = Path.GetFullPath(args[0]), output = Path.GetFullPath(args[1]);
@@ -190,12 +228,16 @@ namespace AnthropicProxyDesktop
                 var occupied = new TcpListener(IPAddress.Loopback, port);
                 occupied.Start();
                 try {
-                    try { controller.Start(settings); throw new Exception("Expected occupied-port startup failure"); }
-                    catch (ProxyCommandException error) {
-                        Require(!error.Details.Contains("Historical upstream"), "Startup error contains old request warnings");
-                        Require(error.Details.Contains("Error:"), "Startup failure diagnostic is missing");
+                    foreach (bool background in new[] { true, false }) {
+                        settings.Background = background;
+                        try { controller.Start(settings); throw new Exception("Expected occupied-port startup failure"); }
+                        catch (ProxyCommandException error) {
+                            Require(!error.Details.Contains("Historical upstream"), "Startup error contains old request warnings");
+                            Require(error.Details.Contains("Could not listen on"), "Startup failure diagnostic is missing");
+                            Require(!error.Details.Contains("Starting proxy in foreground mode"), "Normal startup text appeared in the error report");
+                        }
                     }
-                } finally { occupied.Stop(); }
+                } finally { occupied.Stop(); settings.Background = true; }
                 controller.Start(settings);
                 using (var cancellation = new System.Threading.CancellationTokenSource()) {
                     var polling = Task.Run(delegate { while (!cancellation.IsCancellationRequested) { controller.IsRunning(); Thread.Sleep(1); } });

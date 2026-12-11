@@ -53,7 +53,7 @@ public static class StoreWindow {
     # Exercise the startup API in the installed package.
     $output = (Resolve-Path dist/ui-test).Path
     Invoke-CommandInDesktopPackage -PackageFamilyName $identity.PackageFamilyName -AppId App -Command (Join-Path $package.InstallLocation 'Anthropic-Proxy-RS-Win.exe') -Args "--package-self-test `"$output`"" -PreventBreakaway
-    $deadline = (Get-Date).AddSeconds(30)
+    $deadline = (Get-Date).AddSeconds(45)
     while (-not (Test-Path dist/ui-test/msix-runtime-result.txt) -and -not (Test-Path dist/ui-test/desktop-test-error.txt) -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 200 }
     if (-not (Test-Path dist/ui-test/msix-runtime-result.txt)) {
         Get-Content dist/ui-test/desktop-test-error.txt -ErrorAction SilentlyContinue

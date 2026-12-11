@@ -6,7 +6,7 @@ This package includes a native Windows Forms settings app and the 64-bit Rust pr
 
 Extract the ZIP to a permanent folder and open `Anthropic-Proxy-RS-Win.exe`. Keep all packaged files together, including `Anthropic-Proxy-RS-Win.exe.config`. The app follows the Windows app light/dark setting, including changes while it is open, and respects Windows high contrast colors.
 
-Enter the upstream URL, API key and any model overrides. Choose **Apply** to save the form and update a running proxy. A stopped proxy stays stopped until you choose **Start**. The same button changes to **Stop** while the proxy is running. Start uses the last applied settings and preserves the current form for editing; the tray's start command does the same. **Status** refreshes the current process status. The colored status text appears beneath these three buttons: green for running, red for stopped and orange for warnings.
+Enter the upstream URL, API key and any model overrides. Choose **Apply** to save the form and update a running proxy. A stopped proxy stays stopped until you choose **Start**. The same button changes to **Stop** while the proxy is running. Start uses the last applied settings and preserves the current form for editing. The tray's start command does the same. **Status** checks the current process and shows the time of the check. The colored status text beneath the buttons is green for running, red for stopped and orange for warnings.
 
 Background mode leaves the proxy running when the window closes. With background mode disabled, closing its controlling window stops that proxy. The CLI remains available separately; the app manages its own per-user proxy instance.
 
