@@ -10,8 +10,8 @@ usage() {
     cat <<'EOF'
 Usage: install.sh [options]
 
-Install anthropic-proxy. Tries downloading a pre-built binary first,
-falls back to cargo install from git.
+Install anthropic-proxy. Verifies the SHA-256 checksum of pre-built
+binaries. Use --cargo to build from source.
 
 Options:
   --repo <url>      Git repository URL
@@ -59,53 +59,69 @@ detect_target() {
     echo "${arch}-${os}"
 }
 
-try_binary_install() {
+try_binary_install() (
     local tag="$1" target="$2" install_dir="$3"
-
-    if ! need_cmd curl && ! need_cmd wget; then
-        echo "Neither curl nor wget found, skipping binary download" >&2
+    local repo="${repo_url#https://github.com/}"
+    repo="${repo%.git}"
+    if [[ ! "$repo" =~ ^[a-zA-Z0-9_.-]+/[a-zA-Z0-9_.-]+$ ]]; then
+        echo "Binary downloads require a GitHub repository. Use --cargo for other repositories." >&2
         return 1
     fi
 
-    local repo="${ANTHROPIC_PROXY_INSTALL_REPO:-$DEFAULT_REPO}"
-    local base_url="https://github.com/${repo}/releases"
+    if ! need_cmd curl && ! need_cmd wget; then
+        echo "Binary downloads require curl or wget." >&2
+        return 1
+    fi
 
-    if [[ -z "$tag" ]]; then
-        tag="$(curl -fsSL -o /dev/null -w '%{url_effective}' "${base_url}/latest" 2>/dev/null | grep -oE 'v[0-9]+\.[0-9]+\.[0-9]+' || true)"
-        if [[ -z "$tag" ]]; then
-            echo "Could not detect latest release" >&2
-            return 1
-        fi
+    if [[ ! "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+        echo "Specify a release tag with --tag vX.Y.Z, or build from source with --cargo." >&2
+        return 1
     fi
 
     local archive_name="${DEFAULT_PACKAGE_NAME}-${target}.tar.gz"
-    local url="${base_url}/download/${tag}/${archive_name}"
+    local url="https://github.com/${repo}/releases/download/${tag}/${archive_name}"
+    local tmpdir
+    tmpdir="$(mktemp -d)" || return 1
+    trap 'rm -rf -- "$tmpdir"' EXIT
 
     echo "Downloading ${DEFAULT_PACKAGE_NAME} ${tag} for ${target}..."
-
-    local tmpdir
-    tmpdir="$(mktemp -d)"
-    trap 'rm -rf "$tmpdir"' EXIT
-
     if need_cmd curl; then
-        curl -fsSL "$url" -o "${tmpdir}/${archive_name}" || return 1
+        curl --proto '=https' --proto-redir '=https' -fsSL "$url" -o "$tmpdir/$archive_name" || return 1
+        curl --proto '=https' --proto-redir '=https' -fsSL "$url.sha256" -o "$tmpdir/checksum" || return 1
     else
-        wget -q "$url" -O "${tmpdir}/${archive_name}" || return 1
+        wget --https-only -q "$url" -O "$tmpdir/$archive_name" || return 1
+        wget --https-only -q "$url.sha256" -O "$tmpdir/checksum" || return 1
     fi
 
-    tar xzf "${tmpdir}/${archive_name}" -C "$tmpdir"
+    local expected filename actual
+    read -r expected filename < "$tmpdir/checksum" || return 1
+    if [[ ! "$expected" =~ ^[a-fA-F0-9]{64}$ || "$filename" != "$archive_name" ]]; then
+        echo "The release checksum file is invalid." >&2
+        return 1
+    fi
+    if need_cmd sha256sum; then
+        actual="$(sha256sum "$tmpdir/$archive_name")" || return 1
+    elif need_cmd shasum; then
+        actual="$(shasum -a 256 "$tmpdir/$archive_name")" || return 1
+    else
+        echo "Checksum verification requires sha256sum or shasum." >&2
+        return 1
+    fi
+    if [[ "${actual%% *}" != "$(printf '%s' "$expected" | tr '[:upper:]' '[:lower:]')" ]]; then
+        echo "The release archive failed SHA-256 verification." >&2
+        return 1
+    fi
 
-    mkdir -p "$install_dir"
-    mv "${tmpdir}/${DEFAULT_PACKAGE_NAME}" "${install_dir}/${DEFAULT_PACKAGE_NAME}"
-    chmod +x "${install_dir}/${DEFAULT_PACKAGE_NAME}"
-
+    tar xzf "$tmpdir/$archive_name" -C "$tmpdir" -- "$DEFAULT_PACKAGE_NAME" || return 1
+    [[ -f "$tmpdir/$DEFAULT_PACKAGE_NAME" && ! -L "$tmpdir/$DEFAULT_PACKAGE_NAME" ]] || return 1
+    mkdir -p "$install_dir" || return 1
+    install -m 755 "$tmpdir/$DEFAULT_PACKAGE_NAME" "$install_dir/$DEFAULT_PACKAGE_NAME" || return 1
     echo "Installed ${DEFAULT_PACKAGE_NAME} ${tag} to ${install_dir}/${DEFAULT_PACKAGE_NAME}"
-}
+)
 
 cargo_install() {
     need_cmd cargo || { echo "cargo not found. Install Rust: https://rustup.rs" >&2; exit 127; }
 
-    local repo_url="${ANTHROPIC_PROXY_INSTALL_REPO:-$DEFAULT_REPO_URL}"
     local cmd=(cargo install --locked --git "$repo_url")
 
     [[ -n "$install_root" ]] && cmd+=(--root "$install_root")
@@ -168,12 +184,11 @@ if [[ "$cargo_only" == "0" && -z "$git_branch" && -z "$git_rev" ]]; then
     install_dir="${install_root:+$install_root/bin}"
     install_dir="${install_dir:-/usr/local/bin}"
 
-    if target="$(detect_target)"; then
-        if try_binary_install "$git_tag" "$target" "$install_dir"; then
-            exit 0
-        fi
-        echo "Binary download failed, falling back to cargo install..."
+    if target="$(detect_target)" && try_binary_install "$git_tag" "$target" "$install_dir"; then
+        exit 0
     fi
+    echo "Binary installation failed. Request a source build explicitly with --cargo." >&2
+    exit 1
 fi
 
 cargo_install
