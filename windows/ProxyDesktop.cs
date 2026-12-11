@@ -310,7 +310,9 @@ namespace AnthropicProxyDesktop
                     string log = ReadLog();
                     if (log.StartsWith(previousLog, StringComparison.Ordinal)) log = log.Substring(previousLog.Length);
                     if (!String.IsNullOrWhiteSpace(log)) details = (details + Environment.NewLine + log).Trim();
-                } catch (Exception error) when (error is IOException || error is UnauthorizedAccessException) {
+                } catch (IOException error) {
+                    details = (details + Environment.NewLine + "Could not read the startup log: " + error.Message).Trim();
+                } catch (UnauthorizedAccessException error) {
                     details = (details + Environment.NewLine + "Could not read the startup log: " + error.Message).Trim();
                 }
             }
