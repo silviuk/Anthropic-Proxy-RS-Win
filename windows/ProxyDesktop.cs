@@ -16,7 +16,7 @@ using Microsoft.Win32;
 
 [assembly: System.Runtime.Versioning.TargetFramework(".NETFramework,Version=v4.8", FrameworkDisplayName = ".NET Framework 4.8")]
 [assembly: System.Reflection.AssemblyTitle("Anthropic-Proxy-RS-Win")]
-[assembly: System.Reflection.AssemblyVersion("1.6.0.0")]
+[assembly: System.Reflection.AssemblyVersion("1.6.1.0")]
 
 namespace AnthropicProxyDesktop
 {
@@ -133,6 +133,7 @@ namespace AnthropicProxyDesktop
         string RuntimePath { get { return Path.Combine(DirectoryPath, "runtime-paths.json"); } }
         internal string PidPath { get { return RuntimePaths()[0]; } }
         internal string LogPath { get { return RuntimePaths()[1]; } }
+        internal string LogDirectory { get { return Path.GetDirectoryName(LogPath); } }
         Process foreground;
         internal bool HasForeground { get { return foreground != null && !foreground.HasExited; } }
         string[] RuntimePaths()
@@ -585,29 +586,46 @@ namespace AnthropicProxyDesktop
             AutoScaleDimensions = new SizeF(96, 96);
             var area = Screen.FromPoint(Cursor.Position).WorkingArea;
             ClientSize = new Size(800, Math.Min(810, Math.Max(620, area.Height - 80)));
-            MinimumSize = new Size(700, 660);
+            MinimumSize = new Size(700, 640);
             StartPosition = FormStartPosition.CenterScreen;
             var root = new TableLayoutPanel { Dock = DockStyle.Fill, Padding = new Padding(20), ColumnCount = 1, RowCount = 4 };
+            root.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
             root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
             root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
             root.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
             root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-            var title = new Label { Text = "Anthropic-Proxy-RS-Win", AutoSize = true, Font = new Font("Segoe UI", 20, FontStyle.Bold), Margin = new Padding(0, 0, 0, 8) };
-            root.Controls.Add(title, 0, 0);
-            status.AutoSize = true; status.MaximumSize = new Size(750, 0); status.Margin = new Padding(0, 8, 0, 4); status.Text = "Checking proxy status...";
-            var profileBar = new TableLayoutPanel { Dock = DockStyle.Fill, AutoSize = true, ColumnCount = 7, RowCount = 2, Margin = new Padding(0, 0, 0, 12) };
+            var header = new TableLayoutPanel { Dock = DockStyle.Fill, AutoSize = true, ColumnCount = 2, RowCount = 1, Margin = new Padding(0, 0, 0, 8) };
+            header.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+            header.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+            var title = new Label { Text = "Anthropic-Proxy-RS-Win", AutoSize = true, Font = new Font("Segoe UI", 20, FontStyle.Bold), Anchor = AnchorStyles.Left, Margin = new Padding(0) };
+            var setupHelp = new Button { Text = "Help", AccessibleDescription = "Open GitHub setup instructions for Claude Code and Claude Desktop", AutoSize = true, Anchor = AnchorStyles.Right };
+            setupHelp.Click += delegate { TryAction(delegate { OpenLink("https://github.com/silviuk/Anthropic-Proxy-RS-Win#configure-claude-code-and-claude-desktop"); }); };
+            header.Controls.Add(title, 0, 0);
+            header.Controls.Add(setupHelp, 1, 0);
+            root.Controls.Add(header, 0, 0);
+            status.AutoSize = true; status.Margin = new Padding(0, 6, 0, 4); status.Text = "Checking proxy status...";
+            var profileBar = new TableLayoutPanel { Dock = DockStyle.Fill, AutoSize = true, ColumnCount = 3, RowCount = 3, Margin = new Padding(0, 0, 0, 10) };
             profileBar.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
             profileBar.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-            for (int i = 0; i < 5; i++) profileBar.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-            profileBar.Controls.Add(new Label { Text = "Saved setting profiles", AutoSize = true, Margin = new Padding(0, 7, 10, 0) }, 0, 0);
+            profileBar.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+            for (int i = 0; i < 3; i++) profileBar.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            var profileLabel = new Label { Text = "Saved setting profiles", AutoSize = true, Anchor = AnchorStyles.Left, Margin = new Padding(0, 0, 10, 0) };
+            profileBar.Controls.Add(profileLabel, 0, 0);
             profileNames.Dock = DockStyle.Fill; profileNames.DropDownStyle = ComboBoxStyle.DropDown;
+            profileNames.MinimumSize = new Size(145, 0);
+            profileNames.Margin = new Padding(0, 3, 8, 3);
             profileNames.AccessibleName = "Saved setting profiles"; profileNames.MaxLength = 80;
             profileNames.AutoCompleteMode = AutoCompleteMode.SuggestAppend; profileNames.AutoCompleteSource = AutoCompleteSource.ListItems;
             profileBar.Controls.Add(profileNames, 1, 0);
+            var profileActions = new FlowLayoutPanel { AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, WrapContents = false, Anchor = AnchorStyles.Left, Margin = new Padding(0) };
             saveProfile.Text = "Save"; loadProfile.Text = "Load"; renameProfile.Text = "Rename"; importProfile.Text = "Import..."; exportProfile.Text = "Export...";
-            int column = 2;
-            foreach (Button button in new[] { saveProfile, loadProfile, renameProfile, importProfile, exportProfile })
-            { button.AutoSize = true; button.MinimumSize = new Size(65, 28); profileBar.Controls.Add(button, column++, 0); }
+            foreach (Button button in new[] { saveProfile, loadProfile, renameProfile, importProfile, exportProfile }) {
+                button.AutoSize = true;
+                button.MinimumSize = new Size(65, 28);
+                button.Margin = new Padding(0, 3, 6, 3);
+                profileActions.Controls.Add(button);
+            }
+            profileBar.Controls.Add(profileActions, 2, 0);
             saveProfile.Click += delegate { TryAction(SaveProfile); };
             loadProfile.Click += delegate { TryAction(delegate { LoadProfile(true); }); };
             renameProfile.Click += delegate { TryAction(delegate {
@@ -634,8 +652,22 @@ namespace AnthropicProxyDesktop
                 }
             }); };
             var profileHint = new Label { Text = "Type a name to save a new profile. Load fills the form; apply it when ready.", AutoSize = true, Margin = new Padding(0, 5, 0, 0) };
-            profileBar.Controls.Add(profileHint, 0, 1); profileBar.SetColumnSpan(profileHint, 7);
+            profileBar.Controls.Add(profileHint, 0, 2); profileBar.SetColumnSpan(profileHint, 3);
             root.Controls.Add(profileBar, 0, 1);
+            EventHandler reflowProfiles = delegate {
+                int width = root.ClientSize.Width - root.Padding.Horizontal - profileBar.Margin.Horizontal;
+                int inlineWidth = profileLabel.PreferredWidth + profileLabel.Margin.Horizontal
+                    + profileNames.MinimumSize.Width + profileNames.Margin.Horizontal
+                    + profileActions.PreferredSize.Width;
+                bool stacked = width < inlineWidth;
+                if (stacked == (profileBar.GetRow(profileActions) == 1)) return;
+                profileBar.SuspendLayout();
+                profileBar.SetColumnSpan(profileActions, 1);
+                profileBar.SetCellPosition(profileActions, new TableLayoutPanelCellPosition(stacked ? 0 : 2, stacked ? 1 : 0));
+                profileBar.SetColumnSpan(profileActions, stacked ? 3 : 1);
+                profileBar.ResumeLayout();
+            };
+            root.ClientSizeChanged += reflowProfiles;
             tabs.Dock = DockStyle.Fill;
             var settingsTab = new Panel { Padding = new Padding(10), AutoScroll = true, AccessibleName = "Settings" };
             var logTab = new Panel { Padding = new Padding(10), AccessibleName = "Logs" };
@@ -717,6 +749,7 @@ namespace AnthropicProxyDesktop
             settingsTab.Controls.Add(fields);
 
             var logLayout = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 3 };
+            logLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
             logLayout.RowStyles.Add(new RowStyle(SizeType.AutoSize)); logLayout.RowStyles.Add(new RowStyle(SizeType.Percent, 100)); logLayout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
             logLayout.Controls.Add(new Label { Text = "Proxy activity and app diagnostics. Body logging is controlled in Settings.", AutoSize = true, Margin = new Padding(0, 0, 0, 8) }, 0, 0);
             logs.Dock = DockStyle.Fill; logs.ReadOnly = true; logs.Font = new Font("Consolas", 9); logs.WordWrap = false; logs.DetectUrls = false; logs.AccessibleName = "Request and response logs";
@@ -725,7 +758,7 @@ namespace AnthropicProxyDesktop
             var clear = new Button { Text = "Clear logs", AutoSize = true };
             clear.Click += async delegate { await ClearLogsAsync(); };
             var open = new Button { Text = "Open log folder", AutoSize = true };
-            open.Click += delegate { TryAction(delegate { Process.Start(new ProcessStartInfo("explorer.exe", Controller.Quote(controller.DirectoryPath)) { UseShellExecute = true }); }); };
+            open.Click += delegate { TryAction(delegate { Process.Start(new ProcessStartInfo("explorer.exe", Controller.Quote(controller.LogDirectory)) { UseShellExecute = true }); }); };
             logButtons.Controls.Add(clear); logButtons.Controls.Add(open);
             logLayout.Controls.Add(logButtons, 0, 2); logTab.Controls.Add(logLayout);
             root.Controls.Add(tabs, 0, 2);
@@ -735,13 +768,22 @@ namespace AnthropicProxyDesktop
             apply.Click += async delegate { await ApplyAsync(); };
             toggle.Click += async delegate { await ToggleAsync(); };
             statusButton.Click += async delegate { await CheckStatusAsync(); };
-            var footer = new TableLayoutPanel { Dock = DockStyle.Fill, AutoSize = true, ColumnCount = 2 };
-            footer.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50)); footer.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50));
-            footer.Controls.Add(actions, 0, 0);
-            footer.SetColumnSpan(actions, 2);
-            footer.Controls.Add(status, 0, 1); footer.SetColumnSpan(status, 2);
-            var about = new TableLayoutPanel { Size = new Size(300, 60), Anchor = AnchorStyles.Right | AnchorStyles.Bottom, ColumnCount = 1, RowCount = 3 };
-            about.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+            var footer = new TableLayoutPanel { Dock = DockStyle.Fill, AutoSize = true, ColumnCount = 2, RowCount = 1, Margin = new Padding(0) };
+            footer.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+            footer.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+            var controls = new TableLayoutPanel { Dock = DockStyle.Fill, AutoSize = true, ColumnCount = 1, RowCount = 2, Margin = new Padding(0) };
+            controls.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+            controls.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            controls.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            controls.Controls.Add(actions, 0, 0);
+            controls.Controls.Add(status, 0, 1);
+            controls.SizeChanged += delegate {
+                int width = controls.ClientSize.Width - status.Margin.Horizontal;
+                if (width > 0 && width != status.MaximumSize.Width) status.MaximumSize = new Size(width, 0);
+            };
+            footer.Controls.Add(controls, 0, 0);
+            var about = new TableLayoutPanel { AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, Anchor = AnchorStyles.Right | AnchorStyles.Bottom, ColumnCount = 1, RowCount = 3, Margin = new Padding(12, 0, 0, 0) };
+            about.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
             for (int i = 0; i < 3; i++) about.RowStyles.Add(new RowStyle(SizeType.AutoSize));
             about.Controls.Add(new Label { Text = "v" + typeof(Program).Assembly.GetName().Version.ToString(3) + " • Silviu Vlasceanu", AutoSize = true, Font = new Font("Segoe UI", 8.5f) });
             var github = new LinkLabel { Text = "GitHub: Anthropic-Proxy-RS-Win", AutoSize = true, Font = new Font("Segoe UI", 8.5f) };
@@ -749,9 +791,10 @@ namespace AnthropicProxyDesktop
             var fork = new LinkLabel { Text = "Original proxy: Ivan Zakutnii (m0n0x41d)", AutoSize = true, Font = new Font("Segoe UI", 8.5f) };
             fork.LinkClicked += delegate { OpenLink("https://github.com/m0n0x41d/anthropic-proxy-rs"); };
             about.Controls.Add(github); about.Controls.Add(fork);
-            foreach (Label label in about.Controls) { label.Dock = DockStyle.Fill; label.TextAlign = ContentAlignment.MiddleRight; }
-            footer.Controls.Add(about, 1, 2);
+            foreach (Label label in about.Controls) label.Anchor = AnchorStyles.Right;
+            footer.Controls.Add(about, 1, 0);
             root.Controls.Add(footer, 0, 3); Controls.Add(root);
+            reflowProfiles(this, EventArgs.Empty);
             AcceptButton = apply;
             LoadSettings();
             timer.Interval = 1000;
@@ -827,7 +870,8 @@ namespace AnthropicProxyDesktop
                             ImportProfile(file.FileName); configFile.Text = file.FileName; noEnvFile.Checked = false;
                         }
                 } else {
-                    using (var file = new SaveFileDialog { FileName = text == pidFile ? "proxy.pid" : "requests.log", OverwritePrompt = false })
+                    using (var file = new SaveFileDialog { InitialDirectory = text == logFile ? controller.LogDirectory : controller.DirectoryPath,
+                        FileName = text == pidFile ? "proxy.pid" : "requests.log", OverwritePrompt = false })
                         if (file.ShowDialog(this) == DialogResult.OK) text.Text = file.FileName;
                 }
             }); };
@@ -837,9 +881,13 @@ namespace AnthropicProxyDesktop
         {
             int row = table.RowCount++;
             table.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-            var caption = new Label { Text = label, AutoSize = true, Margin = new Padding(0, 7, 8, 7) };
-            table.Controls.Add(caption, 0, row);
-            field.Dock = DockStyle.Fill; field.Margin = new Padding(3, 4, 3, 4);
+            if (label.Length > 0) {
+                var caption = new Label { Text = label, AutoSize = true, Anchor = AnchorStyles.Left, Margin = new Padding(0, 4, 8, 4) };
+                table.Controls.Add(caption, 0, row);
+            }
+            if (field is Label || field is CheckBox || field is Button) field.Anchor = AnchorStyles.Left;
+            else field.Dock = DockStyle.Fill;
+            field.Margin = new Padding(3, 4, 3, 4);
             if (String.IsNullOrEmpty(field.AccessibleName)) field.AccessibleName = label;
             table.Controls.Add(field, 1, row);
         }

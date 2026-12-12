@@ -26,6 +26,48 @@ The [Windows package](https://github.com/silviuk/Anthropic-Proxy-RS-Win/releases
 
 The screenshots show version 1.5.4 running on Windows with a local test endpoint and a masked test key. **Apply** saves the form and updates a running proxy. **Start/Stop** uses the last applied settings, and **Status** refreshes the process status.
 
+### Configure Claude Code and Claude Desktop
+
+The proxy must be running on the same PC. Configure it with your OpenAI-compatible provider's endpoint and key.
+
+#### Claude Code
+
+In PowerShell, use the local proxy for this terminal session:
+
+```powershell
+$env:ANTHROPIC_BASE_URL = 'http://localhost:3000'
+$env:ANTHROPIC_API_KEY = 'sk-dummy-key'
+$env:ANTHROPIC_MODEL = 'claude-sonnet-4-6'
+claude
+```
+
+Use the proxy's saved provider key and model mapping as described below. This example uses a loopback listener without a proxy client token. See [Claude Code's gateway guide](https://code.claude.com/docs/en/llm-gateway) for client-side configuration.
+
+#### Claude Desktop with third-party inference
+
+1. In **Anthropic-Proxy-RS-Win**, enter your OpenAI-compatible provider's URL and actual **API key**. Leave **Use each client's API key** unchecked. Keep the listener on `127.0.0.1` and port `3000` for this same-PC setup.
+2. Under **Model mapping**, add `claude-sonnet-4-6=YOUR_UPSTREAM_MODEL_ID` using the exact model ID from your provider. Leave **Completion model** and **Reasoning model** blank to use this mapping. Choose **Apply**, then **Start**.
+3. In Claude Desktop, open the top-left app menu on the sign-in screen. Choose **Help → Troubleshooting → Enable Developer Mode**, then **Developer → Configure Third-Party Inference…**. [Anthropic's in-app configuration guide](https://claude.com/docs/third-party/claude-desktop/in-app-configuration#open-the-configuration-window)
+
+| Claude Desktop setting | Value |
+| --- | --- |
+| Inference provider | **Gateway** |
+| Credential kind | **Static API key** |
+| Gateway base URL | `http://localhost:3000` |
+| Gateway API key | `sk-dummy-key` |
+| Gateway auth scheme | **Bearer** (default) |
+| Model ID | `claude-sonnet-4-6` |
+| Display name | The name of your actual upstream model, as you want it shown in the picker |
+| Tier alias | `sonnet` |
+| Offer 1M-context variant | Enable only if you've verified that the provider and proxy can handle 1M-token requests for this model |
+| Only show the 1M option | Enable only if the 1M variant is offered and you want to hide the standard entry |
+
+Use the base URL as shown. Claude Desktop appends `/v1/messages`. The proxy uses its saved provider key when it forwards the request, so the example uses a placeholder in Claude Desktop. If you configured a **Proxy client token**, add it as an `X-Proxy-Token` header under **Custom request headers**. [Anthropic's gateway guide](https://claude.com/docs/third-party/claude-desktop/gateway#configure-the-app)
+
+You can use another Claude model ID that your version of Claude Desktop recognizes. Use the same ID on the left side of the proxy mapping and choose its tier alias. Claude Desktop can also infer the context window from the ID, so pick one whose expected limits fit your setup. [Anthropic's model configuration guide](https://claude.com/docs/third-party/claude-desktop/models)
+
+Choose **Test connection**, then **Apply Changes** and **Relaunch now**. Select the model by its display name and send a short message to check the setup.
+
 ## Quick Start
 
 For Windows, download the installation package or portable ZIP from [GitHub Releases](https://github.com/silviuk/Anthropic-Proxy-RS-Win/releases/latest). The instructions below are for building from source. [Task](https://taskfile.dev) can run the build commands; install it with `brew install go-task` on macOS or follow the [installation guide](https://taskfile.dev/installation/).

@@ -18,6 +18,8 @@ HTTP upstreams remain available. The settings page shows an inline warning that 
 
 Settings are saved under `%LOCALAPPDATA%\AnthropicProxy`. The API key is encrypted with Windows DPAPI for the current Windows account; it is decrypted only when needed and passed to the child proxy through its environment, never a command-line argument. The desktop uses its own settings rather than discovering `.env` files. The advanced fields accept model mappings as `source=target;other=target` and ignored prompt terms separated by semicolons.
 
+**Help** opens the [Claude Code and Claude Desktop setup instructions](README.md#configure-claude-code-and-claude-desktop).
+
 ### Save and import named settings
 
 Use the **Saved setting profiles** dropdown above the form:
@@ -83,7 +85,7 @@ Keep the extracted folder in place while autostart is enabled. After moving the 
 
 Open the **Logs** tab for live activity. Check **Verbose (-v, --verbose): request/response bodies** and save to capture prompts, replies, tool data and streamed content. Capture is off by default. These logs may contain private message content; HTTP authorization headers and API keys are not recorded by the proxy's body logger.
 
-Logs are stored in `%LOCALAPPDATA%\AnthropicProxy\requests.log`. The proxy rotates at approximately 10 MiB and retains one backup. The viewer shows the most recent 256 KB. **Clear logs** clears both the active file and backup. Turning body capture off restarts a running proxy without capture; earlier captured bodies remain until cleared or rotated. **Open log folder** opens the settings and logs folder.
+Logs are stored in `%LOCALAPPDATA%\AnthropicProxy\requests.log`. The proxy rotates at approximately 10 MiB and retains one backup. The viewer shows the most recent 256 KB. **Clear logs** clears both the active file and backup. Turning body capture off restarts a running proxy without capture; earlier captured bodies remain until cleared or rotated. **Open log folder** opens the folder containing the active log file, including a custom path if you set one.
 
 If autostart fails, inspect `startup-error.txt` in the same folder and open the app to correct the settings.
 

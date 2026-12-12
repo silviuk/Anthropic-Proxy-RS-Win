@@ -67,6 +67,62 @@ namespace AnthropicProxyDesktop
                 }
             }
         }
+        static System.Collections.Generic.IEnumerable<Control> Descendants(Control parent)
+        {
+            foreach (Control child in parent.Controls) {
+                yield return child;
+                foreach (Control nested in Descendants(child)) yield return nested;
+            }
+        }
+
+        static void RequireVisibleBounds(MainWindow window, Control control)
+        {
+            Rectangle bounds = control.RectangleToScreen(control.ClientRectangle);
+            Require(control.Visible && bounds.Width > 0 && bounds.Height > 0
+                && window.RectangleToScreen(window.ClientRectangle).Contains(bounds), control.Text + " is clipped");
+            for (Control parent = control.Parent; parent != window; parent = parent.Parent)
+                Require(parent.RectangleToScreen(parent.ClientRectangle).Contains(bounds), control.Text + " is clipped by its layout container");
+        }
+
+        static async Task TestResize(MainWindow window, string output)
+        {
+            var controls = Descendants(window).ToArray();
+            var export = controls.OfType<Button>().Single(button => button.Text == "Export...");
+            var setupHelp = controls.OfType<Button>().Single(button => button.Text == "Help");
+            var logView = controls.OfType<RichTextBox>().Single();
+            var settingsPage = controls.OfType<Panel>().Single(panel => panel.AccessibleName == "Settings" && panel.AutoScroll);
+            Control[] shared = new[] { setupHelp, export, window.StartStopButton, window.StatusButton }.Cast<Control>()
+                .Concat(controls.OfType<LinkLabel>()).Concat(new Control[] { window.ProfileDropdown, window.StatusLabel }).ToArray();
+            Size original = window.Size;
+            try {
+                window.Size = new Size(400, 350);
+                Require(window.Size == window.MinimumSize, "The window accepted a size below its minimum");
+                await window.CapturePreview(Path.Combine(output, "minimum-settings-light.png"), false, false);
+                foreach (Control control in shared) RequireVisibleBounds(window, control);
+                Require(!settingsPage.HorizontalScroll.Visible && settingsPage.VerticalScroll.Visible,
+                    "Settings should scroll vertically at the minimum size without a horizontal scrollbar");
+                int narrowFieldWidth = window.UpstreamField.Width;
+                int narrowSettingsHeight = settingsPage.Height;
+                await window.CapturePreview(Path.Combine(output, "minimum-logs-dark.png"), true, true);
+                RequireVisibleBounds(window, logView);
+                Size narrowLogs = logView.Size;
+
+                window.WindowState = FormWindowState.Maximized;
+                await window.CapturePreview(Path.Combine(output, "maximized-settings-light.png"), false, false);
+                foreach (Control control in shared) RequireVisibleBounds(window, control);
+                Require(window.UpstreamField.Width > narrowFieldWidth && settingsPage.Height > narrowSettingsHeight,
+                    "The settings fields and viewport did not use the larger window");
+                Require(!settingsPage.HorizontalScroll.Visible, "The maximized settings page scrolls horizontally");
+                await window.CapturePreview(Path.Combine(output, "maximized-logs-dark.png"), true, true);
+                RequireVisibleBounds(window, logView);
+                Require(logView.Width > narrowLogs.Width && logView.Height > narrowLogs.Height,
+                    "The log viewer did not use the larger window");
+            } finally {
+                window.WindowState = FormWindowState.Normal;
+                window.Size = original;
+            }
+        }
+
         static void Require(bool condition, string message) { if (!condition) throw new Exception(message); }
         static void Reject(Action action, string message)
         {
@@ -365,6 +421,8 @@ namespace AnthropicProxyDesktop
                             controller.Start(settings); controller.ClearLogs();
                             window.ThemeOverride = null; window.ApplyTheme();
                             Require((window.BackColor.GetBrightness() < 0.5f) == MainWindow.SystemDark(), "System theme selection failed");
+                            progress("Testing minimum and maximized layouts");
+                            await TestResize(window, output);
                             window.MaximumSize = new Size(1920, 1080);
                             window.MinimumSize = new Size(1366, 768);
                             window.Size = new Size(1366, 768);
