@@ -416,7 +416,7 @@ namespace AnthropicProxyDesktop
                             await window.RefreshLogAsync();
                             Require(window.StatusColor == Color.Orange, "Warning state is not orange in dark mode");
                             await window.CapturePreview(Path.Combine(output, "warning-dark.png"), true, false);
-                            controller.Stop(); await window.RefreshStatusAsync();
+                            await window.ToggleAsync();
                             Require(window.StatusColor == Color.Salmon, "Stopped state is not red in dark mode");
                             controller.Start(settings); controller.ClearLogs();
                             window.ThemeOverride = null; window.ApplyTheme();
@@ -443,9 +443,11 @@ namespace AnthropicProxyDesktop
                 controller.Start(settings); controller.Stop();
                 Require(!controller.ReadLog().Contains("desktop-request-marker"), "Clearing logs did not remove bodies");
                 Require(!controller.Load().CaptureBodies, "Logging disable did not persist");
+                string customLogFolder = Path.Combine(directory, "custom log directory");
+                Directory.CreateDirectory(customLogFolder);
                 var optionsSettings = new Settings { Upstream = settings.Upstream, Port = port, Debug = true, Background = false,
                     NoEnvFile = false, ConfigFile = Path.Combine(directory, "runtime.env"),
-                    PidFile = Path.Combine(directory, "custom process.pid"), LogFile = Path.Combine(directory, "custom requests.log") };
+                    PidFile = Path.Combine(directory, "custom process.pid"), LogFile = Path.Combine(customLogFolder, "requests.log") };
                 File.WriteAllText(optionsSettings.ConfigFile, "COMPLETION_MODEL=config-model\n");
                 string arguments = Controller.StartArguments(optionsSettings, optionsSettings.PidFile, optionsSettings.LogFile);
                 Require(arguments.Contains("--debug") && arguments.Contains("--config") && !arguments.Contains("--verbose") && !arguments.Contains("--no-env-file"), "Logging/config flags do not match CLI settings");
@@ -454,6 +456,7 @@ namespace AnthropicProxyDesktop
                 optionsSettings.CaptureBodies = false;
                 controller.Start(optionsSettings);
                 Require(controller.HasForeground && controller.PidPath == optionsSettings.PidFile && controller.LogPath == optionsSettings.LogFile, "Foreground/custom path controls failed");
+                Require(controller.LogDirectory == customLogFolder, "The log folder did not follow the custom log path");
                 Require(new WebClient().DownloadString("http://127.0.0.1:" + port + "/health") == "OK", "Foreground proxy is not serving");
                 controller.Stop(); Require(!controller.IsRunning(), "Foreground stop failed");
                 File.WriteAllText(Path.Combine(output, "desktop-test-result.txt"), "PASS: saved settings, DPAPI key encryption, input validation, autostart enable/disable, quoted paths, native window rendering, light/dark/system themes, proxy start/stop, inline startup error with details in Logs, requests/responses in logs, closing UI keeps proxy running, log clearing and capture setting persistence, profile migration/save/load/rename, dropdown selection, .env and encrypted JSON import, duplicate import names and invalid-import preservation, export without key by default and explicit-key round-trip, export warning, green/red/orange status, debug/verbose CLI flags, config file, foreground mode and custom PID/log files.\r\n");
