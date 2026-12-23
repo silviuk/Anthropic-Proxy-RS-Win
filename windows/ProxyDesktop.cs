@@ -16,7 +16,7 @@ using Microsoft.Win32;
 
 [assembly: System.Runtime.Versioning.TargetFramework(".NETFramework,Version=v4.8", FrameworkDisplayName = ".NET Framework 4.8")]
 [assembly: System.Reflection.AssemblyTitle("Anthropic-Proxy-RS-Win")]
-[assembly: System.Reflection.AssemblyVersion("1.6.1.0")]
+[assembly: System.Reflection.AssemblyVersion("1.6.2.0")]
 
 namespace AnthropicProxyDesktop
 {
@@ -220,10 +220,11 @@ namespace AnthropicProxyDesktop
             result.Append('\\', slashes * 2).Append('"');
             return result.ToString();
         }
-        internal bool IsRunning()
+        internal bool IsRunning() { int pid; long created; return TryGetWorker(0, out pid, out created); }
+        bool TryGetWorker(long earliestCreation, out int pid, out long created)
         {
-            int pid;
-            long created = 0;
+            pid = 0;
+            created = 0;
             try {
                 using (var file = new FileStream(PidPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
                 using (var reader = new StreamReader(file))
@@ -238,6 +239,7 @@ namespace AnthropicProxyDesktop
             }
             catch (FileNotFoundException) { return false; }
             catch (DirectoryNotFoundException) { return false; }
+            if (created < earliestCreation) return false;
             try
             {
                 using (Process process = Process.GetProcessById(pid))
@@ -321,7 +323,8 @@ namespace AnthropicProxyDesktop
             request.ReadWriteTimeout = 2000;
             request.AllowAutoRedirect = false;
             using (var response = (System.Net.HttpWebResponse)request.GetResponse())
-                if (response.StatusCode != System.Net.HttpStatusCode.OK)
+            using (var reader = new StreamReader(response.GetResponseStream()))
+                if (response.StatusCode != System.Net.HttpStatusCode.OK || reader.Read() != 'O' || reader.Read() != 'K' || reader.Read() != -1)
                     throw new Exception("The proxy did not pass its local health check.");
         }
         internal void Stop()
@@ -399,6 +402,7 @@ namespace AnthropicProxyDesktop
                     if (foreground != process) process.Dispose();
                 }
             }
+            long started = DateTime.UtcNow.ToFileTimeUtc();
             using (Process process = Process.Start(info))
             {
                 Trace("Command: process started; waiting for exit");
@@ -408,11 +412,35 @@ namespace AnthropicProxyDesktop
                 if (process.ExitCode != 0)
                 {
                     string action = settings != null ? "start" : arguments.StartsWith("stop ", StringComparison.Ordinal) ? "stop" : "run the command for";
-                    throw CommandFailure(action, process.ExitCode, diagnostic, settings != null ? previousLog : null);
+                    var failure = CommandFailure(action, process.ExitCode, diagnostic, settings != null ? previousLog : null);
+                    if (settings == null) throw failure;
+                    CheckLauncherFailure(settings, started, process.Id, process.ExitCode, failure);
                 }
                 return "";
             }
         }
+        internal readonly System.Collections.Concurrent.ConcurrentQueue<ProxyCommandException> StartupWarnings =
+            new System.Collections.Concurrent.ConcurrentQueue<ProxyCommandException>();
+
+        // A failed launcher can leave a fully initialized worker behind. Preserve the
+        // original failure unless the same new worker survives the local health check.
+        internal void CheckLauncherFailure(Settings settings, long started, int launcherPid, int exitCode, ProxyCommandException failure)
+        {
+            if (!settings.Background || started <= 0) throw failure;
+            int workerPid;
+            try {
+                int after;
+                long created, verified;
+                if (!TryGetWorker(started, out workerPid, out created)) throw failure;
+                VerifyHealth(settings);
+                if (!TryGetWorker(started, out after, out verified) || after != workerPid || created != verified) throw failure;
+            } catch (ProxyCommandException) { throw; }
+              catch (Exception) { throw failure; }
+            StartupWarnings.Enqueue(new ProxyCommandException(
+                String.Format("Background launcher PID {0} exited with 0x{1:X8}. Worker PID {2} passed /health.", launcherPid, exitCode, workerPid),
+                failure.Details));
+        }
+
         ProxyCommandException CommandFailure(string action, int exitCode, Task<string> diagnostic, string previousLog)
         {
             string details = diagnostic.Wait(1000) ? diagnostic.Result.Trim() : "";
@@ -1120,6 +1148,9 @@ namespace AnthropicProxyDesktop
         internal Task RefreshStatusAsync()
         {
             if (busy || IsDisposed) return Task.FromResult(0);
+            ProxyCommandException warning;
+            while (controller.StartupWarnings.TryDequeue(out warning))
+                RecordDiagnostic("Warning: proxy running after a launcher error.", warning);
             if (statusRefresh.IsCompleted) statusRefresh = UpdateStatusAsync(processRevision);
             return statusRefresh;
         }

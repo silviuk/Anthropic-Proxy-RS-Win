@@ -265,10 +265,30 @@ namespace AnthropicProxyDesktop
 
                 progress("Starting autostart and process control tests");
                 controller.AutoStart(); Require(!controller.IsRunning(), "Disabled autostart started proxy");
+                long launchTime = DateTime.UtcNow.ToFileTimeUtc();
                 controller.SetAutostart(true); controller.AutoStart(); controller.SetAutostart(false);
                 Require(controller.IsRunning(), "Enabled autostart did not start proxy");
+                progress("Checking failed launcher with a live worker");
+                const int violation = unchecked((int)0xC0000005);
+                var failure = new ProxyCommandException("Simulated launcher crash", "launcher stderr");
+                controller.CheckLauncherFailure(settings, launchTime, 123, violation, failure);
+                ProxyCommandException warning;
+                Require(controller.StartupWarnings.TryDequeue(out warning) && warning.Message.Contains("0xC0000005") &&
+                    warning.Details == failure.Details && controller.IsRunning(), "Launcher recovery lost diagnostics or worker");
+                try {
+                    controller.CheckLauncherFailure(settings, DateTime.UtcNow.AddSeconds(1).ToFileTimeUtc(), 123, violation, failure);
+                    throw new Exception("Recovered using a pre-existing worker");
+                } catch (ProxyCommandException error) { Require(error == failure, "Lost stale worker error"); }
+                try {
+                    controller.CheckLauncherFailure(new Settings { Port = 0 }, launchTime, 123, violation, failure);
+                    throw new Exception("Recovered despite failed health check");
+                } catch (ProxyCommandException error) { Require(error == failure, "Lost unhealthy worker error"); }
                 controller.Start(settings); // Repeated start must leave the managed instance running.
                 controller.Stop();
+                try {
+                    controller.CheckLauncherFailure(settings, launchTime, 123, violation, failure);
+                    throw new Exception("Recovered without a worker");
+                } catch (ProxyCommandException error) { Require(error == failure, "Lost missing worker error"); }
                 File.AppendAllText(controller.LogPath, "Historical upstream returned 403 Forbidden\r\n");
                 var occupied = new TcpListener(IPAddress.Loopback, port);
                 occupied.Start();
@@ -459,7 +479,7 @@ namespace AnthropicProxyDesktop
                 Require(controller.LogDirectory == customLogFolder, "The log folder did not follow the custom log path");
                 Require(new WebClient().DownloadString("http://127.0.0.1:" + port + "/health") == "OK", "Foreground proxy is not serving");
                 controller.Stop(); Require(!controller.IsRunning(), "Foreground stop failed");
-                File.WriteAllText(Path.Combine(output, "desktop-test-result.txt"), "PASS: saved settings, DPAPI key encryption, input validation, autostart enable/disable, quoted paths, native window rendering, light/dark/system themes, proxy start/stop, inline startup error with details in Logs, requests/responses in logs, closing UI keeps proxy running, log clearing and capture setting persistence, profile migration/save/load/rename, dropdown selection, .env and encrypted JSON import, duplicate import names and invalid-import preservation, export without key by default and explicit-key round-trip, export warning, green/red/orange status, debug/verbose CLI flags, config file, foreground mode and custom PID/log files.\r\n");
+                File.WriteAllText(Path.Combine(output, "desktop-test-result.txt"), "PASS: saved settings, DPAPI key encryption, input validation, autostart enable/disable, quoted paths, native window rendering, light/dark/system themes, proxy start/stop, failed launcher recovery and negative checks, inline startup error with details in Logs, requests/responses in logs, closing UI keeps proxy running, log clearing and capture setting persistence, profile migration/save/load/rename, dropdown selection, .env and encrypted JSON import, duplicate import names and invalid-import preservation, export without key by default and explicit-key round-trip, export warning, green/red/orange status, debug/verbose CLI flags, config file, foreground mode and custom PID/log files.\r\n");
             }
             catch {
                 try { File.WriteAllText(Path.Combine(output, "failure-proxy.log"), controller.ReadLog()); } catch {}
